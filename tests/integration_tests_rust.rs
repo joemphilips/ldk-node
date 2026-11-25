@@ -21,6 +21,7 @@ use bitcoin::{Address, Amount, ScriptBuf, Txid};
 use common::logging::{
 	init_log_logger, validate_log_entry, CollectingLogWriter, MultiNodeLogger, TestLogWriter,
 };
+use common::splice_peer::SplicePeer;
 use common::{
 	bump_fee_and_broadcast, configure_chain_source, distribute_funds_unconfirmed,
 	do_channel_full_cycle, expect_channel_pending_event, expect_channel_ready_event,
@@ -30,8 +31,8 @@ use common::{
 	open_channel_no_wait, open_channel_push_amt, open_channel_with_all,
 	premine_and_distribute_funds, premine_blocks, prepare_rbf, random_chain_source, random_config,
 	setup_bitcoind_and_electrsd, setup_builder, setup_node, setup_two_nodes, splice_in_with_all,
-	wait_for_block, wait_for_tx, InMemoryStore, NodePaymentExt, TestChainSource, TestConfig,
-	TestNode, TestStoreType, TestSyncStore,
+	wait_for_block, wait_for_channel_ready_to_send, wait_for_tx, InMemoryStore, NodePaymentExt,
+	TestChainSource, TestConfig, TestNode, TestStoreType, TestSyncStore,
 };
 use electrsd::corepc_node::{self, Node as BitcoinD};
 use electrsd::ElectrsD;
@@ -2246,35 +2247,34 @@ async fn splice_channel() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
 
-	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+	let node_a = setup_node(&chain_source, random_config());
+	let peer = SplicePeer::start(&chain_source, node_a.node_id(), false);
 
 	let address_a = node_a.onchain_payment().new_address().unwrap();
-	let address_b = node_b.onchain_payment().new_address().unwrap();
-	let premine_amount_sat = 5_000_000;
+	let premine_amount_sat = 9_000_000;
 	premine_and_distribute_funds(
 		&bitcoind.client,
 		&electrsd.client,
-		vec![address_a, address_b],
+		vec![address_a],
 		Amount::from_sat(premine_amount_sat),
 	)
 	.await;
 
 	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
+	peer.sync_wallets();
 
 	assert_eq!(node_a.list_balances().total_onchain_balance_sats, premine_amount_sat);
-	assert_eq!(node_b.list_balances().total_onchain_balance_sats, premine_amount_sat);
 
-	open_channel(&node_a, &node_b, 4_000_000, false, &electrsd).await;
+	peer.accept_channel(&node_a, 4_000_000, &electrsd).await;
 
 	// Open a channel with Node A contributing the funding
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 
 	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
+	peer.sync_wallets();
 
-	let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
-	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+	let user_channel_id_a = expect_channel_ready_event!(node_a, peer.node_id());
+	peer.expect_channel_ready().await;
 
 	let opening_transaction_fee_sat = 156;
 	let channel = node_a.list_channels().into_iter().next().unwrap();
@@ -2291,101 +2291,31 @@ async fn splice_channel() {
 		node_a.list_balances().total_lightning_balance_sats,
 		4_000_000 - closing_transaction_fee_sat - anchor_output_sat
 	);
-	assert_eq!(node_b.list_balances().total_lightning_balance_sats, 0);
 
 	let address = node_a.onchain_payment().new_address().unwrap();
 	let excessive_splice_out_sats = node_a.list_channels()[0].outbound_capacity_msat / 1000 + 1;
 	assert_eq!(
-		node_a.splice_out(
-			&user_channel_id_a,
-			node_b.node_id(),
-			&address,
-			excessive_splice_out_sats
-		),
+		node_a.splice_out(&user_channel_id_a, peer.node_id(), &address, excessive_splice_out_sats),
 		Err(NodeError::ChannelSplicingFailed),
 	);
 
 	// Test that splicing and payments fail when there are insufficient funds
-	let address = node_b.onchain_payment().new_address().unwrap();
 	let amount_msat = 400_000_000;
 
 	assert_eq!(
-		node_b.splice_in(&user_channel_id_b, node_b.node_id(), 5_000_000),
-		Err(NodeError::ChannelSplicingFailed),
+		node_a.splice_in(&user_channel_id_a, peer.node_id(), 6_000_000),
+		Err(NodeError::InsufficientFunds),
 	);
 	assert_eq!(
-		node_b.splice_out(&user_channel_id_b, node_b.node_id(), &address, amount_msat / 1000),
-		Err(NodeError::ChannelSplicingFailed),
-	);
-	assert_eq!(
-		node_b.spontaneous_payment().send(amount_msat, node_a.node_id(), None),
+		node_a.spontaneous_payment().send(5_000_000_000, peer.node_id(), None),
 		Err(NodeError::PaymentSendingFailed)
 	);
 
-	// Splice-in funds for Node B so that it has outbound liquidity to make a payment
-	node_b.splice_in(&user_channel_id_b, node_a.node_id(), 4_000_000).unwrap();
+	// Splice-in funds for Node A
+	node_a.splice_in(&user_channel_id_a, peer.node_id(), 4_000_000).unwrap();
 
-	let txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
-
-	// Node B contributed to this splice, so wait for its funding broadcast to be classified before
-	// syncing — otherwise a sync racing the broadcaster's queue records a generic on-chain payment.
-	wait_for_classified_funding_payment(&node_b, txo.txid).await;
-	wait_for_tx(&electrsd.client, txo.txid).await;
-
-	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
-
-	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
-
-	expect_channel_ready_event!(node_a, node_b.node_id());
-	expect_channel_ready_event!(node_b, node_a.node_id());
-
-	let expected_splice_in_fee_sat = 251;
-	let expected_splice_in_onchain_cost_sat = 253;
-
-	// BDK 3.1.0 avoids the previous per-UTXO fee rounding during coin selection. Keep the
-	// remaining 2-sat LDK/BDK fee-accounting drift explicit so a dependency change cannot silently
-	// reintroduce the larger surplus. Rather than giving the extra sats to the miner, LDK sends
-	// them to the channel balance since there may not be a change output.
-	let expected_splice_in_lightning_balance_sat = 4_000_002;
-
-	let payments = node_b.list_all_payments();
-	let payment =
-		payments.into_iter().find(|p| p.id == PaymentId(txo.txid.to_byte_array())).unwrap();
-	assert_eq!(payment.fee_paid_msat, Some(expected_splice_in_fee_sat * 1_000));
-
-	assert_eq!(
-		node_b.list_balances().total_onchain_balance_sats,
-		premine_amount_sat - 4_000_000 - expected_splice_in_onchain_cost_sat
-	);
-	assert_eq!(
-		node_b.list_balances().total_lightning_balance_sats,
-		expected_splice_in_lightning_balance_sat
-	);
-
-	let payment_id =
-		node_b.spontaneous_payment().send(amount_msat, node_a.node_id(), None).unwrap();
-
-	expect_payment_successful_event!(node_b, payment_id, None);
-	expect_payment_received_event!(node_a, amount_msat);
-
-	// Mine a block to give time for the HTLC to resolve
-	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
-
-	assert_eq!(
-		node_a.list_balances().total_lightning_balance_sats,
-		4_000_000 - closing_transaction_fee_sat - anchor_output_sat + amount_msat / 1000
-	);
-	assert_eq!(
-		node_b.list_balances().total_lightning_balance_sats,
-		expected_splice_in_lightning_balance_sat - amount_msat / 1000
-	);
-
-	// Splice-out funds for Node A from the payment sent by Node B
-	let address = node_a.onchain_payment().new_address().unwrap();
-	node_a.splice_out(&user_channel_id_a, node_b.node_id(), &address, amount_msat / 1000).unwrap();
-
-	let txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
+	let txo = expect_splice_negotiated_event!(node_a, peer.node_id());
+	peer.expect_splice_pending(txo).await;
 
 	// Node A contributed to this splice, so wait for its funding broadcast to be classified before
 	// syncing — otherwise a sync racing the broadcaster's queue records a generic on-chain payment.
@@ -2395,10 +2325,66 @@ async fn splice_channel() {
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 
 	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
+	peer.sync_wallets();
 
-	expect_channel_ready_event!(node_a, node_b.node_id());
-	expect_channel_ready_event!(node_b, node_a.node_id());
+	expect_channel_ready_event!(node_a, peer.node_id());
+	peer.expect_channel_ready().await;
+
+	let expected_splice_in_fee_sat = 251;
+	let expected_splice_in_onchain_cost_sat = 253;
+
+	// BDK 3.1.0 avoids the previous per-UTXO fee rounding during coin selection. Keep the
+	// remaining 2-sat LDK/BDK fee-accounting drift explicit so a dependency change cannot silently
+	// reintroduce the larger surplus. Rather than giving the extra sats to the miner, LDK sends
+	// them to the channel balance since there may not be a change output.
+	let expected_lightning_balance_sat =
+		4_000_000 - closing_transaction_fee_sat - anchor_output_sat + 4_000_002;
+
+	let payments = node_a.list_all_payments();
+	let payment =
+		payments.into_iter().find(|p| p.id == PaymentId(txo.txid.to_byte_array())).unwrap();
+	assert_eq!(payment.fee_paid_msat, Some(expected_splice_in_fee_sat * 1_000));
+
+	let expected_onchain_balance_sat = premine_amount_sat
+		- 4_000_000
+		- opening_transaction_fee_sat
+		- 4_000_000
+		- expected_splice_in_onchain_cost_sat;
+	assert_eq!(node_a.list_balances().total_onchain_balance_sats, expected_onchain_balance_sat);
+	assert_eq!(node_a.list_balances().total_lightning_balance_sats, expected_lightning_balance_sat);
+
+	let payment_id = node_a.spontaneous_payment().send(amount_msat, peer.node_id(), None).unwrap();
+
+	expect_payment_successful_event!(node_a, payment_id, None);
+	peer.expect_payment_received(amount_msat).await;
+
+	// Mine a block to give time for the HTLC to resolve
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+
+	assert_eq!(
+		node_a.list_balances().total_lightning_balance_sats,
+		expected_lightning_balance_sat - amount_msat / 1000
+	);
+
+	// Splice-out funds for Node A
+	let address = node_a.onchain_payment().new_address().unwrap();
+	node_a.splice_out(&user_channel_id_a, peer.node_id(), &address, amount_msat / 1000).unwrap();
+
+	let txo = expect_splice_negotiated_event!(node_a, peer.node_id());
+	peer.expect_splice_pending(txo).await;
+
+	// Node A contributed to this splice, so wait for its funding broadcast to be classified before
+	// syncing — otherwise a sync racing the broadcaster's queue records a generic on-chain payment.
+	wait_for_classified_funding_payment(&node_a, txo.txid).await;
+	wait_for_tx(&electrsd.client, txo.txid).await;
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+
+	node_a.sync_wallets().unwrap();
+	peer.sync_wallets();
+
+	expect_channel_ready_event!(node_a, peer.node_id());
+	peer.expect_channel_ready().await;
 
 	let expected_splice_out_fee_sat = 183;
 
@@ -2421,12 +2407,59 @@ async fn splice_channel() {
 
 	assert_eq!(
 		node_a.list_balances().total_onchain_balance_sats,
-		premine_amount_sat - 4_000_000 - opening_transaction_fee_sat + amount_msat / 1000
+		expected_onchain_balance_sat + amount_msat / 1000
 	);
 	assert_eq!(
 		node_a.list_balances().total_lightning_balance_sats,
-		4_000_000 - closing_transaction_fee_sat - anchor_output_sat - expected_splice_out_fee_sat
+		expected_lightning_balance_sat - 2 * (amount_msat / 1000) - expected_splice_out_fee_sat
 	);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn inbound_splice_is_refused() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+
+	let address_a = node_a.onchain_payment().new_address().unwrap();
+	let address_b = node_b.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address_a, address_b],
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let funding_txo = open_channel(&node_a, &node_b, 2_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 1_000_000).unwrap();
+	expect_event!(node_a, SpliceNegotiationFailed);
+
+	// The refusal disconnects the peers. It does not close the channel.
+	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	node_a.connect(node_b.node_id(), address_b, false).unwrap();
+	wait_for_channel_ready_to_send(&node_a, &node_b, 1_000_000).await;
+	for node in [&node_a, &node_b] {
+		let channels = node.list_channels();
+		assert_eq!(channels.len(), 1);
+		assert_eq!(channels[0].funding_txo, Some(funding_txo));
+		assert_eq!(channels[0].channel_value_sats, 2_000_000);
+	}
+
+	let payment_id = node_a.spontaneous_payment().send(1_000_000, node_b.node_id(), None).unwrap();
+	expect_payment_successful_event!(node_a, payment_id, None);
+	expect_payment_received_event!(node_b, 1_000_000);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
 }
 
 /// Canary for the upstream behavior the zero-activity skip in `classify_funding` works around:
@@ -2447,15 +2480,13 @@ async fn zero_conf_splice_out_funding_rebroadcast_canary() {
 
 	// The skip leaves no trace in the payment stores — that is its point — so observe it through
 	// Node A's logs. `setup_two_nodes` wires file loggers, so build the pair manually with a
-	// collector, Node B trusting Node A for 0conf.
+	// collector, the peer trusting Node A for 0conf.
 	let logger_a = Arc::new(CollectingLogWriter::new());
 	let mut config_a = random_config();
 	config_a.log_writer = TestLogWriter::Custom(logger_a.clone());
 	let node_a = setup_node(&chain_source, config_a);
 
-	let mut config_b = random_config();
-	config_b.node_config.trusted_peers_0conf.push(node_a.node_id());
-	let node_b = setup_node(&chain_source, config_b);
+	let peer = SplicePeer::start(&chain_source, node_a.node_id(), true);
 
 	let address_a = node_a.onchain_payment().new_address().unwrap();
 	let premine_amount_sat = 5_000_000;
@@ -2468,34 +2499,34 @@ async fn zero_conf_splice_out_funding_rebroadcast_canary() {
 	.await;
 	node_a.sync_wallets().unwrap();
 
-	open_channel(&node_a, &node_b, 2_000_000, false, &electrsd).await;
+	peer.accept_channel(&node_a, 2_000_000, &electrsd).await;
 
 	// 0conf: the channel is ready without any confirmations.
-	let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
-	expect_channel_ready_event!(node_b, node_a.node_id());
+	let user_channel_id_a = expect_channel_ready_event!(node_a, peer.node_id());
+	peer.expect_channel_ready().await;
 
 	// Confirm the original funding so the splice below is the only unconfirmed funding.
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
+	peer.sync_wallets();
 
 	// Splice out to a third-party address: channel funds leave without touching Node A's
 	// on-chain wallet, so no classification path records the transaction.
 	let external_address = bitcoind.client.new_address().unwrap();
-	node_a.splice_out(&user_channel_id_a, node_b.node_id(), &external_address, 500_000).unwrap();
-	let txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
+	node_a.splice_out(&user_channel_id_a, peer.node_id(), &external_address, 500_000).unwrap();
+	let txo = expect_splice_negotiated_event!(node_a, peer.node_id());
+	peer.expect_splice_pending(txo).await;
 
 	// The 0conf splice locks without confirmations, re-signaled as `ChannelReady`.
-	expect_channel_ready_event!(node_a, node_b.node_id());
-	expect_channel_ready_event!(node_b, node_a.node_id());
+	expect_channel_ready_event!(node_a, peer.node_id());
+	peer.expect_channel_ready().await;
 
 	// Locking the splice completed monitor updates that re-offered the unconfirmed funding
 	// transaction; a payment drives further monitor updates and thus further re-broadcasts.
 	let amount_msat = 1_000_000;
-	let payment_id =
-		node_a.spontaneous_payment().send(amount_msat, node_b.node_id(), None).unwrap();
+	let payment_id = node_a.spontaneous_payment().send(amount_msat, peer.node_id(), None).unwrap();
 	expect_payment_successful_event!(node_a, payment_id, None);
-	expect_payment_received_event!(node_b, amount_msat);
+	peer.expect_payment_received(amount_msat).await;
 
 	// Canary: the skip saw a re-offer. When this stops firing, LDK no longer re-offers the
 	// promoted-but-unconfirmed splice through the generic funding path. The line is also the
@@ -2536,16 +2567,14 @@ async fn zero_conf_splice_in_funding_rebroadcast_canary() {
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
 
 	// The guard leaves no trace in the stores, so observe the re-offers through Node A's logs.
-	// `setup_two_nodes` wires file loggers, so build the pair manually with a collector, Node B
-	// trusting Node A for 0conf.
+	// `setup_two_nodes` wires file loggers, so build the pair manually with a collector, the
+	// peer trusting Node A for 0conf.
 	let logger_a = Arc::new(CollectingLogWriter::new());
 	let mut config_a = random_config();
 	config_a.log_writer = TestLogWriter::Custom(logger_a.clone());
 	let node_a = setup_node(&chain_source, config_a);
 
-	let mut config_b = random_config();
-	config_b.node_config.trusted_peers_0conf.push(node_a.node_id());
-	let node_b = setup_node(&chain_source, config_b);
+	let peer = SplicePeer::start(&chain_source, node_a.node_id(), true);
 
 	let address_a = node_a.onchain_payment().new_address().unwrap();
 	let premine_amount_sat = 5_000_000;
@@ -2558,25 +2587,26 @@ async fn zero_conf_splice_in_funding_rebroadcast_canary() {
 	.await;
 	node_a.sync_wallets().unwrap();
 
-	open_channel(&node_a, &node_b, 2_000_000, false, &electrsd).await;
+	peer.accept_channel(&node_a, 2_000_000, &electrsd).await;
 
 	// 0conf: the channel is ready without any confirmations.
-	let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
-	expect_channel_ready_event!(node_b, node_a.node_id());
+	let user_channel_id_a = expect_channel_ready_event!(node_a, peer.node_id());
+	peer.expect_channel_ready().await;
 
 	// Confirm the original funding so the splice below is the only unconfirmed funding and Node
 	// A's change from the open is spendable for the splice contribution.
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
+	peer.sync_wallets();
 
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 1_000_000).unwrap();
-	let txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
+	node_a.splice_in(&user_channel_id_a, peer.node_id(), 1_000_000).unwrap();
+	let txo = expect_splice_negotiated_event!(node_a, peer.node_id());
+	peer.expect_splice_pending(txo).await;
 	wait_for_classified_funding_payment(&node_a, txo.txid).await;
 
 	// The 0conf splice locks without confirmations, re-signaled as `ChannelReady`.
-	expect_channel_ready_event!(node_a, node_b.node_id());
-	expect_channel_ready_event!(node_b, node_a.node_id());
+	expect_channel_ready_event!(node_a, peer.node_id());
+	peer.expect_channel_ready().await;
 
 	let splice_payments = |node: &Node| {
 		node.list_payments_matching(
@@ -2591,10 +2621,9 @@ async fn zero_conf_splice_in_funding_rebroadcast_canary() {
 	// Locking the splice completed monitor updates that re-offered the unconfirmed funding
 	// transaction; a payment drives further monitor updates and thus further re-broadcasts.
 	let amount_msat = 1_000_000;
-	let payment_id =
-		node_a.spontaneous_payment().send(amount_msat, node_b.node_id(), None).unwrap();
+	let payment_id = node_a.spontaneous_payment().send(amount_msat, peer.node_id(), None).unwrap();
 	expect_payment_successful_event!(node_a, payment_id, None);
-	expect_payment_received_event!(node_b, amount_msat);
+	peer.expect_payment_received(amount_msat).await;
 
 	// Canary: generic re-offers of the splice reached classification while its record held the
 	// interactive-funding classification. Waiting for the second occurrence also makes the
@@ -2620,11 +2649,13 @@ async fn zero_conf_splice_in_funding_rebroadcast_canary() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "this node refuses inbound splices, and no test peer supports RBF of a splice"]
 async fn rbf_splice_channel() {
 	run_rbf_splice_channel_test(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "this node refuses inbound splices, and no test peer supports RBF of a splice"]
 async fn rbf_splice_channel_original_candidate_confirms() {
 	run_rbf_splice_channel_test(true).await;
 }
@@ -2906,45 +2937,46 @@ async fn funding_payment_graduates_without_channel_ready() {
 async fn splice_payment_reorged_to_unconfirmed() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
-	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+	let node_a = setup_node(&chain_source, random_config());
+	let peer = SplicePeer::start(&chain_source, node_a.node_id(), false);
 
 	let address_a = node_a.onchain_payment().new_address().unwrap();
-	let address_b = node_b.onchain_payment().new_address().unwrap();
 	let premine_amount_sat = 5_000_000;
 	premine_and_distribute_funds(
 		&bitcoind.client,
 		&electrsd.client,
-		vec![address_a, address_b],
+		vec![address_a],
 		Amount::from_sat(premine_amount_sat),
 	)
 	.await;
 
 	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
+	peer.sync_wallets();
 
-	open_channel(&node_a, &node_b, 4_000_000, false, &electrsd).await;
+	peer.accept_channel(&node_a, 4_000_000, &electrsd).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
+	peer.sync_wallets();
 
-	let _user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
-	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+	let user_channel_id_a = expect_channel_ready_event!(node_a, peer.node_id());
+	peer.expect_channel_ready().await;
 
-	// node_b splices in, recording a funding payment it contributed to.
-	node_b.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000).unwrap();
-	let splice_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
+	// node_a splices in, recording a funding payment it contributed to.
+	node_a.splice_in(&user_channel_id_a, peer.node_id(), 500_000).unwrap();
+	let splice_txo = expect_splice_negotiated_event!(node_a, peer.node_id());
+	peer.expect_splice_pending(splice_txo).await;
 	wait_for_tx(&electrsd.client, splice_txo.txid).await;
-	// Ensure node_b classified the splice before syncing so the test exercises a funding payment's
+	// Ensure node_a classified the splice before syncing so the test exercises a funding payment's
 	// reorg rather than a generic on-chain payment's.
-	wait_for_classified_funding_payment(&node_b, splice_txo.txid).await;
+	wait_for_classified_funding_payment(&node_a, splice_txo.txid).await;
 
 	// Confirm the splice with a single block — confirmed, but short of `ANTI_REORG_DELAY`, so the
 	// payment is `Confirmed`/`Pending` rather than graduated.
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
-	node_b.sync_wallets().unwrap();
+	node_a.sync_wallets().unwrap();
 
 	let payment_id = PaymentId(splice_txo.txid.to_byte_array());
-	let payment = node_b.payment(&payment_id).unwrap().expect("splice payment exists");
+	let payment = node_a.payment(&payment_id).unwrap().expect("splice payment exists");
 	assert_eq!(payment.status, PaymentStatus::Pending);
 	assert!(matches!(
 		payment.kind,
@@ -2963,11 +2995,11 @@ async fn splice_payment_reorged_to_unconfirmed() {
 			.expect("failed to generate empty block");
 	}
 	wait_for_block(&bitcoind.client, &electrsd.client, original_height as usize + 1).await;
-	node_b.sync_wallets().unwrap();
+	node_a.sync_wallets().unwrap();
 
 	// The funding payment returns to `Unconfirmed` and stays `Pending`, exercising the
 	// `TxUnconfirmed` arm for a funding payment.
-	let payment = node_b.payment(&payment_id).unwrap().expect("splice payment still exists");
+	let payment = node_a.payment(&payment_id).unwrap().expect("splice payment still exists");
 	assert_eq!(payment.status, PaymentStatus::Pending);
 	assert!(matches!(
 		payment.kind,
@@ -2975,10 +3007,11 @@ async fn splice_payment_reorged_to_unconfirmed() {
 	));
 
 	node_a.stop().unwrap();
-	node_b.stop().unwrap();
+	peer.stop();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "this node refuses inbound splices, and no test peer supports RBF of a splice"]
 async fn splice_in_rbf_joins_counterparty_splice() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -5178,10 +5211,10 @@ async fn open_channel_variants_reserve_funds_for_anchor_peers() {
 async fn splice_in_with_all_balance() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
-	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+	let node_a = setup_node(&chain_source, random_config());
+	let peer = SplicePeer::start(&chain_source, node_a.node_id(), false);
 
 	let addr_a = node_a.onchain_payment().new_address().unwrap();
-	let addr_b = node_b.onchain_payment().new_address().unwrap();
 
 	let premine_amount_sat = 5_000_000;
 	let channel_amount_sat = 1_000_000;
@@ -5189,24 +5222,24 @@ async fn splice_in_with_all_balance() {
 	premine_and_distribute_funds(
 		&bitcoind.client,
 		&electrsd.client,
-		vec![addr_a, addr_b],
+		vec![addr_a],
 		Amount::from_sat(premine_amount_sat),
 	)
 	.await;
 	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
+	peer.sync_wallets();
 	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
 
 	// Open a channel with a fixed amount first
-	let funding_txo = open_channel(&node_a, &node_b, channel_amount_sat, false, &electrsd).await;
+	let funding_txo = peer.accept_channel(&node_a, channel_amount_sat, &electrsd).await;
 
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 
 	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
+	peer.sync_wallets();
 
-	let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
-	let _user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+	let user_channel_id_a = expect_channel_ready_event!(node_a, peer.node_id());
+	peer.expect_channel_ready().await;
 
 	let channels = node_a.list_channels();
 	assert_eq!(channels.len(), 1);
@@ -5217,15 +5250,17 @@ async fn splice_in_with_all_balance() {
 	assert!(balance_before_splice > 0);
 
 	// Splice in with all remaining on-chain funds
-	splice_in_with_all(&node_a, &node_b, &user_channel_id_a, &electrsd).await;
+	let splice_txo =
+		splice_in_with_all(&node_a, peer.node_id(), &user_channel_id_a, &electrsd).await;
+	peer.expect_splice_pending(splice_txo).await;
 
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 
 	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
+	peer.sync_wallets();
 
-	let _user_channel_id_a2 = expect_channel_ready_event!(node_a, node_b.node_id());
-	let _user_channel_id_b2 = expect_channel_ready_event!(node_b, node_a.node_id());
+	let _user_channel_id_a2 = expect_channel_ready_event!(node_a, peer.node_id());
+	peer.expect_channel_ready().await;
 
 	// After splicing with all balance, channel value should be close to the premined amount
 	// minus fees and anchor reserve
@@ -5249,7 +5284,7 @@ async fn splice_in_with_all_balance() {
 	);
 
 	node_a.stop().unwrap();
-	node_b.stop().unwrap();
+	peer.stop();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

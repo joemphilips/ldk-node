@@ -516,7 +516,7 @@ pub(crate) fn default_user_config(config: &Config) -> UserConfig {
 	user_config.channel_handshake_config.negotiate_scid_privacy = true;
 	user_config.channel_handshake_config.negotiate_anchor_zero_fee_commitments =
 		config.anchor_channels_config.enable_zero_fee_commitments;
-	user_config.reject_inbound_splices = false;
+	user_config.reject_inbound_splices = true;
 
 	let may_announce = may_announce_channel(config).is_ok();
 	user_config.accept_forwards_to_priv_channels = may_announce;
@@ -870,6 +870,11 @@ mod tests {
 		ElectrumSyncConfig, EsploraSyncConfig, NodeAlias, SocketAddress,
 		DEFAULT_FULL_SCAN_STOP_GAP, MAX_FULL_SCAN_STOP_GAP, MIN_FULL_SCAN_STOP_GAP,
 	};
+
+	#[test]
+	fn default_user_config_rejects_inbound_splices() {
+		assert!(default_user_config(&Config::default()).reject_inbound_splices);
+	}
 
 	#[test]
 	fn node_announce_channel() {

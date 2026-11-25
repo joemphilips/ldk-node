@@ -10,6 +10,7 @@
 
 pub(crate) mod external_node;
 pub(crate) mod logging;
+pub(crate) mod splice_peer;
 
 #[cfg(cln_test)]
 pub(crate) mod cln;
@@ -1210,12 +1211,13 @@ pub async fn open_channel_with_all(
 }
 
 pub async fn splice_in_with_all(
-	node_a: &TestNode, node_b: &TestNode, user_channel_id: &UserChannelId, electrsd: &ElectrsD,
-) {
-	node_a.splice_in_with_all(user_channel_id, node_b.node_id()).unwrap();
+	node: &TestNode, peer_id: PublicKey, user_channel_id: &UserChannelId, electrsd: &ElectrsD,
+) -> OutPoint {
+	node.splice_in_with_all(user_channel_id, peer_id).unwrap();
 
-	let splice_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
+	let splice_txo = expect_splice_negotiated_event!(node, peer_id);
 	wait_for_tx(&electrsd.client, splice_txo.txid).await;
+	splice_txo
 }
 
 pub(crate) async fn do_channel_full_cycle<E: ElectrumApi>(
@@ -1373,7 +1375,7 @@ pub(crate) async fn do_channel_full_cycle<E: ElectrumApi>(
 	}
 
 	let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
-	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
 
 	// After channel_ready, no shutdown should be in progress.
 	assert!(node_a.list_channels().iter().all(|c| matches!(
@@ -1650,53 +1652,6 @@ pub(crate) async fn do_channel_full_cycle<E: ElectrumApi>(
 	// Mine a block to give time for the HTLC to resolve
 	generate_blocks_and_wait(&bitcoind, electrsd, 1).await;
 
-	println!("\nB splices out to pay A");
-	let addr_a = node_a.onchain_payment().new_address().unwrap();
-	let available_splice_out_sat = node_b.list_channels()[0].outbound_capacity_msat / 1000;
-	let splice_out_sat = available_splice_out_sat / 2;
-	assert!(splice_out_sat > 500_000);
-	node_b.splice_out(&user_channel_id_b, node_a.node_id(), &addr_a, splice_out_sat).unwrap();
-
-	let splice_out_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
-	wait_for_tx(electrsd, splice_out_txo.txid).await;
-
-	generate_blocks_and_wait(&bitcoind, electrsd, 6).await;
-	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
-
-	expect_channel_ready_event!(node_a, node_b.node_id());
-	expect_channel_ready_event!(node_b, node_a.node_id());
-
-	assert_eq!(
-		node_a
-			.list_payments_matching(|p| p.direction == PaymentDirection::Inbound
-				&& matches!(p.kind, PaymentKind::Onchain { .. }))
-			.len(),
-		2
-	);
-
-	println!("\nA splices in the splice-out payment from B");
-	let splice_in_sat = splice_out_sat;
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), splice_in_sat).unwrap();
-
-	let splice_in_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
-	wait_for_tx(electrsd, splice_in_txo.txid).await;
-
-	generate_blocks_and_wait(&bitcoind, electrsd, 6).await;
-	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
-
-	expect_channel_ready_event!(node_a, node_b.node_id());
-	expect_channel_ready_event!(node_b, node_a.node_id());
-
-	assert_eq!(
-		node_a
-			.list_payments_matching(|p| p.direction == PaymentDirection::Outbound
-				&& matches!(p.kind, PaymentKind::Onchain { .. }))
-			.len(),
-		2
-	);
-
 	if disable_node_b_reserve {
 		let node_a_channel = node_a.list_channels().into_iter().next().unwrap();
 		let node_a_outbound_capacity_msat = node_a_channel.outbound_capacity_msat;
@@ -1756,7 +1711,7 @@ pub(crate) async fn do_channel_full_cycle<E: ElectrumApi>(
 	expect_event!(node_a, ChannelClosed);
 	expect_event!(node_b, ChannelClosed);
 
-	wait_for_outpoint_spend(electrsd, splice_in_txo).await;
+	wait_for_outpoint_spend(electrsd, funding_txo_a).await;
 
 	generate_blocks_and_wait(&bitcoind, electrsd, 1).await;
 	node_a.sync_wallets().unwrap();
@@ -1851,7 +1806,7 @@ pub(crate) async fn do_channel_full_cycle<E: ElectrumApi>(
 		+ invoice_amount_3_msat
 		+ determined_amount_msat
 		+ keysend_amount_msat)
-		/ 1000 - splice_out_sat;
+		/ 1000;
 	let node_a_upper_bound_sat =
 		(premine_amount_sat - funding_amount_sat) + (funding_amount_sat - sum_of_all_payments_sat);
 	let node_a_lower_bound_sat = node_a_upper_bound_sat - onchain_fee_buffer_sat;
@@ -1879,7 +1834,7 @@ pub(crate) async fn do_channel_full_cycle<E: ElectrumApi>(
 				&& matches!(p.kind, PaymentKind::Onchain { .. })
 		})
 		.len();
-	assert!(node_a_inbound_onchain_count >= 3);
+	assert!(node_a_inbound_onchain_count >= 2);
 	assert!(node_b_inbound_onchain_count >= 2);
 
 	// Check we handled all events
