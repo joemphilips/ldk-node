@@ -17,7 +17,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once, RwLock};
 use std::time::SystemTime;
 
-use bdk_wallet::template::Bip84;
 use bdk_wallet::{KeychainKind, Wallet as BdkWallet};
 use bitcoin::bip32::{ChildNumber, Xpriv};
 use bitcoin::key::Secp256k1;
@@ -1742,13 +1741,13 @@ fn build_with_store_internal(
 	};
 
 	// Initialize the on-chain wallet and chain access
-	let xprv = bitcoin::bip32::Xpriv::new_master(config.network, &seed_bytes).map_err(|e| {
-		log_error!(logger, "Failed to derive master secret: {}", e);
-		BuildError::WalletSetupFailed
-	})?;
+	let xprv =
+		crate::retirement_identity::wallet_master(&seed_bytes, config.network).map_err(|e| {
+			log_error!(logger, "Failed to derive master secret: {}", e);
+			BuildError::WalletSetupFailed
+		})?;
 
-	let descriptor = Bip84(xprv, KeychainKind::External);
-	let change_descriptor = Bip84(xprv, KeychainKind::Internal);
+	let (descriptor, change_descriptor) = crate::retirement_identity::wallet_descriptors(xprv);
 	let mut wallet_persister =
 		KVStoreWalletPersister::new(Arc::clone(&kv_store), Arc::clone(&logger));
 	#[allow(deprecated)]
@@ -2722,6 +2721,25 @@ mod tests {
 				page_token,
 			)
 		}
+	}
+
+	#[test]
+	fn offline_retirement_identity_matches_real_fresh_node_and_first_receive() {
+		use bitcoin::Network;
+		use std::str::FromStr;
+		let mnemonic = bip39::Mnemonic::from_str("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap();
+		let entropy = NodeEntropy::from_bip39_mnemonic(mnemonic, None);
+		let expected = crate::retirement_identity::signet(&entropy).unwrap();
+		let mut builder = NodeBuilder::new();
+		builder.set_network(Network::Signet);
+		let logger = Arc::new(Logger::new_log_facade());
+		// The actual builder persists its address pool into an in-memory store.
+		// No node start, listener, chain connection or external database is used.
+		let node =
+			builder.build_with_store_and_logger(entropy, InMemoryStore::new(), logger).unwrap();
+		assert_eq!(node.node_id(), expected.node_id);
+		assert_eq!(node.onchain_payment().new_address().unwrap(), expected.address);
+		assert_ne!(node.onchain_payment().new_address().unwrap(), expected.address);
 	}
 
 	#[test]

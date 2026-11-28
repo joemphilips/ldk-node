@@ -2478,7 +2478,8 @@ impl WalletKeysManager {
 		seed: &[u8; 32], starting_time_secs: u64, starting_time_nanos: u32, wallet: Arc<Wallet>,
 		logger: Arc<Logger>,
 	) -> Self {
-		let inner = KeysManager::new(seed, starting_time_secs, starting_time_nanos, true);
+		let inner =
+			crate::retirement_identity::signer(seed, starting_time_secs, starting_time_nanos);
 		Self { inner, wallet, logger }
 	}
 

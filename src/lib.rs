@@ -111,6 +111,7 @@ mod message_handler;
 pub mod payment;
 mod peer_store;
 pub mod probing;
+pub mod retirement_identity;
 mod runtime;
 mod scoring;
 mod tx_broadcaster;

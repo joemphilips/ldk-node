@@ -46,6 +46,10 @@ fn inventory(wallet: &bdk_wallet::Wallet) -> Result<DrainInventory, DrainError> 
 			script_pubkey: utxo.txout.script_pubkey,
 		});
 	}
+	Ok(committed_inventory(inputs, total_sat))
+}
+
+fn committed_inventory(mut inputs: Vec<DrainInput>, total_sat: u64) -> DrainInventory {
 	inputs.sort_by_key(|input| input.outpoint);
 	let mut engine = sha256::Hash::engine();
 	engine.input(b"LDKNode/BoundedDrainInventory/v1\0");
@@ -56,11 +60,11 @@ fn inventory(wallet: &bdk_wallet::Wallet) -> Result<DrainInventory, DrainError> 
 		engine.input(&(input.script_pubkey.len() as u32).to_be_bytes());
 		engine.input(input.script_pubkey.as_bytes());
 	}
-	Ok(DrainInventory {
+	DrainInventory {
 		inputs,
 		total_sat,
 		commitment: sha256::Hash::from_engine(engine).to_byte_array(),
-	})
+	}
 }
 
 fn check_candidate(
@@ -175,6 +179,50 @@ mod tests {
 	async fn wallet() -> Arc<Wallet> {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		super::super::tests::new_test_wallet(store, false).await
+	}
+
+	#[test]
+	fn drain_inventory_multi_input_consensus_vector() {
+		// Display order differs from internal Txid order. Numeric vout order also
+		// differs from lexicographic consensus-byte order for 1 and 256.
+		let mut a = [0u8; 32];
+		a[0] = 1;
+		let mut b = [0u8; 32];
+		b[31] = 1;
+		let a = Txid::from_byte_array(a);
+		let b = Txid::from_byte_array(b);
+		let input = |txid, vout, value_sat, byte| {
+			let mut script = vec![0, 20];
+			script.extend([byte; 20]);
+			DrainInput {
+				outpoint: OutPoint { txid, vout },
+				value_sat,
+				script_pubkey: ScriptBuf::from_bytes(script),
+			}
+		};
+		let actual = committed_inventory(
+			vec![
+				input(a, 2, 100_000, 0x11),
+				input(b, 256, 234_567, 0x22),
+				input(b, 1, 345_678, 0x33),
+			],
+			680_245,
+		);
+		assert!(a.to_string() < b.to_string());
+		assert_eq!(
+			actual.inputs.iter().map(|i| i.outpoint).collect::<Vec<_>>(),
+			vec![
+				OutPoint { txid: b, vout: 1 },
+				OutPoint { txid: b, vout: 256 },
+				OutPoint { txid: a, vout: 2 }
+			]
+		);
+		assert_eq!(actual.total_sat, 680_245);
+		// Independently encoded fixture also consumed by the coordinator's Python test.
+		assert_eq!(
+			sha256::Hash::from_byte_array(actual.commitment).to_string(),
+			"74235a0721759cf2c8b406ab62be8d624a1eb0a208390be5f6da1690195fe1e2"
+		);
 	}
 
 	fn funding_update(wallet: &Wallet, count: usize, confirmed: bool) -> Update {
