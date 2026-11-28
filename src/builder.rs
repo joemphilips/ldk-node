@@ -2407,6 +2407,8 @@ fn build_with_store_internal(
 		Arc::clone(&logger),
 	));
 
+	liquidity_source.lsps2_service().set_peer_admission(connection_manager.admission());
+
 	let output_sweeper = match sweeper_bytes_res {
 		Ok(output_sweeper) => Arc::new(output_sweeper),
 		Err(e) => {
@@ -2503,6 +2505,7 @@ fn build_with_store_internal(
 			ProbingStrategyKind::Custom(s) => Arc::clone(s),
 		};
 		Arc::new(Prober {
+			admission: connection_manager.admission(),
 			channel_manager: Arc::clone(&channel_manager),
 			logger: Arc::clone(&logger),
 			strategy,
@@ -2670,6 +2673,7 @@ mod tests {
 	use crate::entropy::NodeEntropy;
 	use crate::io::test_utils::InMemoryStore;
 	use crate::logger::Logger;
+	use crate::{Error, Node};
 
 	struct ChannelManagerReadFailingStore(InMemoryStore);
 
@@ -2740,6 +2744,378 @@ mod tests {
 		assert_eq!(node.node_id(), expected.node_id);
 		assert_eq!(node.onchain_payment().new_address().unwrap(), expected.address);
 		assert_ne!(node.onchain_payment().new_address().unwrap(), expected.address);
+	}
+
+	fn retirement_test_node() -> Node {
+		let mut builder = NodeBuilder::new();
+		builder.set_network(bitcoin::Network::Signet);
+		builder
+			.build_with_store_and_logger(
+				NodeEntropy::from_seed_bytes([42; 64]),
+				InMemoryStore::new(),
+				Arc::new(Logger::new_log_facade()),
+			)
+			.unwrap()
+	}
+
+	#[test]
+	fn retirement_quiescence_tracks_real_pre_handshake_ipv4_and_ipv6_sockets() {
+		for address in ["127.0.0.1:0", "[::1]:0"] {
+			let node = retirement_test_node();
+			node.runtime.block_on(async {
+				let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+				let connect = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+				let (client, accepted) = tokio::join!(connect, listener.accept());
+				let mut client = client.unwrap();
+				let completion = node
+					.connection_manager
+					.setup_inbound(accepted.unwrap().0.into_std().unwrap())
+					.unwrap();
+				assert!(node.peer_manager.list_peers().is_empty()); // No authenticated handshake.
+				let before = node.close_retirement_peer_admission(node.node_id()).unwrap();
+				assert!(before.admission_closed && before.disconnect_requested);
+				assert_eq!(before.active_transports, 1);
+				assert!(!before.quiescent);
+				// Real socket handler completion is the assertion; a timeout only bounds failure.
+				tokio::time::timeout(std::time::Duration::from_secs(5), completion).await.unwrap();
+				use tokio::io::AsyncReadExt;
+				let mut byte = [0];
+				let eof =
+					tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut byte))
+						.await
+						.unwrap();
+				assert!(
+					matches!(eof, Ok(0))
+						|| matches!(eof, Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset)
+				);
+				assert!(node.close_retirement_peer_admission(node.node_id()).unwrap().quiescent);
+			});
+		}
+	}
+
+	#[test]
+	fn retirement_quiescence_rejects_new_outbound_before_socket_and_wrong_identity() {
+		let node = retirement_test_node();
+		let wrong = bitcoin::secp256k1::PublicKey::from_secret_key(
+			&bitcoin::secp256k1::Secp256k1::new(),
+			&bitcoin::secp256k1::SecretKey::from_slice(&[3; 32]).unwrap(),
+		);
+		assert!(node.close_retirement_peer_admission(wrong).is_err());
+		assert!(node.connection_manager.operation().is_ok());
+		assert!(!node.retirement_peer_quiescence(node.node_id()).unwrap().admission_closed);
+		assert!(node.close_retirement_peer_admission(node.node_id()).unwrap().quiescent);
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		listener.set_nonblocking(true).unwrap();
+		let address = listener.local_addr().unwrap().to_string().parse().unwrap();
+		assert_eq!(
+			node.runtime.block_on(node.connection_manager.do_connect_peer(wrong, address)),
+			Err(Error::ConnectionFailed)
+		);
+		assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+		assert!(node.close_retirement_peer_admission(node.node_id()).unwrap().quiescent);
+	}
+
+	#[test]
+	fn retirement_closure_preserves_internal_claim_destination_and_bump_wallet_callbacks() {
+		use lightning::sign::{ChangeDestinationSource, SignerProvider};
+		use lightning::util::wallet_utils::WalletSource;
+		let node = retirement_test_node();
+		assert!(node.close_retirement_peer_admission(node.node_id()).unwrap().quiescent);
+		assert_eq!(node.onchain_payment().new_address(), Err(Error::ConnectionFailed));
+		// These are the actual internal sweep/shutdown/anchor-bump interfaces. They bypass
+		// public address/send admission, without stopping Node's watcher or wallet runtime.
+		assert!(node.keys_manager.get_destination_script([0; 32]).is_ok());
+		assert!(node.keys_manager.get_shutdown_scriptpubkey().is_ok());
+		assert!(node.runtime.block_on(node.keys_manager.get_change_destination_script()).is_ok());
+		assert!(node.runtime.block_on(WalletSource::get_change_script(&*node.wallet)).is_ok());
+		assert!(node.runtime.block_on(WalletSource::list_confirmed_utxos(&*node.wallet)).is_ok());
+		assert!(node.runtime.block_on(node.wallet.get_new_address()).is_ok());
+		assert!(node.close_retirement_peer_admission(node.node_id()).unwrap().quiescent);
+	}
+
+	#[test]
+	fn retirement_closure_keeps_real_claim_sweeper_signing_and_broadcast_active() {
+		use bitcoin::hashes::Hash;
+		use lightning::sign::{
+			ChannelSigner, SignerProvider, SpendableOutputDescriptor, StaticPaymentOutputDescriptor,
+		};
+		let node = retirement_test_node();
+		let keys_id = [7; 32];
+		let signer = node.keys_manager.derive_channel_signer(keys_id);
+		let secp = bitcoin::secp256k1::Secp256k1::new();
+		let payment_key = bitcoin::CompressedPublicKey(signer.pubkeys(&secp).payment_point);
+		let descriptor =
+			SpendableOutputDescriptor::StaticPaymentOutput(StaticPaymentOutputDescriptor {
+				outpoint: lightning::chain::transaction::OutPoint {
+					txid: bitcoin::Txid::from_byte_array([9; 32]),
+					index: 0,
+				},
+				output: bitcoin::TxOut {
+					value: bitcoin::Amount::from_sat(100_000),
+					script_pubkey: bitcoin::Address::p2wpkh(&payment_key, bitcoin::Network::Signet)
+						.script_pubkey(),
+				},
+				channel_keys_id: keys_id,
+				channel_value_satoshis: 100_000,
+				channel_transaction_parameters: None,
+			});
+		assert!(node.close_retirement_peer_admission(node.node_id()).unwrap().quiescent);
+		let handler = node.create_event_handler();
+		node.runtime.block_on(async {
+			handler
+				.handle_event(lightning::events::Event::SpendableOutputs {
+					outputs: vec![descriptor],
+					channel_id: None,
+					counterparty_node_id: None,
+				})
+				.await
+				.unwrap();
+			assert_eq!(node.output_sweeper.tracked_spendable_outputs().len(), 1);
+			node.output_sweeper.regenerate_and_broadcast_spend_if_necessary().await.unwrap();
+			let package = node.tx_broadcaster.get_broadcast_queue().await.try_recv().unwrap();
+			let txs = package.into_sorted_transactions().into_inner();
+			assert_eq!(txs.len(), 1);
+			assert_eq!(txs[0].input.len(), 1);
+			assert!(!txs[0].input[0].witness.is_empty());
+			assert!(!txs[0].output.is_empty());
+		});
+		assert!(node.close_retirement_peer_admission(node.node_id()).unwrap().quiescent);
+	}
+
+	#[test]
+	fn retirement_queued_open_request_already_removed_does_not_replay_forever() {
+		let node = retirement_test_node();
+		assert!(node.close_retirement_peer_admission(node.node_id()).unwrap().quiescent);
+		let handler = node.create_event_handler();
+		let event = lightning::events::Event::OpenChannelRequest {
+			temporary_channel_id: lightning::ln::types::ChannelId::from_bytes([4; 32]),
+			counterparty_node_id: node.node_id(),
+			funding_satoshis: 100_000,
+			channel_negotiation_type: lightning::events::InboundChannelFunds::PushMsat(0),
+			channel_type: lightning::types::features::ChannelTypeFeatures::only_static_remote_key(),
+			is_announced: false,
+			params: lightning::ln::msgs::ChannelParameters {
+				dust_limit_satoshis: 546,
+				max_htlc_value_in_flight_msat: 100_000_000,
+				htlc_minimum_msat: 1,
+				commitment_feerate_sat_per_1000_weight: 253,
+				to_self_delay: 144,
+				max_accepted_htlcs: 30,
+			},
+		};
+		// Disconnect already removed the inbound request. The actual ChannelManager returns
+		// ChannelUnavailable; replaying the queued event must remain handled, with no channel.
+		node.runtime.block_on(handler.handle_event(event.clone())).unwrap();
+		node.runtime.block_on(handler.handle_event(event)).unwrap();
+		assert!(node.list_channels().is_empty());
+	}
+
+	fn retirement_funded_test_node() -> Node {
+		let node = retirement_test_node();
+		use bdk_chain::{BlockId, CheckPoint, ConfirmationBlockTime, TxUpdate};
+		use bitcoin::hashes::Hash;
+		let address = node.onchain_payment().new_address().unwrap();
+		let funding = bitcoin::Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: vec![bitcoin::TxIn {
+				previous_output: bitcoin::OutPoint {
+					txid: bitcoin::Txid::from_byte_array([8; 32]),
+					vout: 1,
+				},
+				..Default::default()
+			}],
+			output: vec![bitcoin::TxOut {
+				value: bitcoin::Amount::from_sat(100_000),
+				script_pubkey: address.script_pubkey(),
+			}],
+		};
+		let genesis =
+			bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Signet).block_hash();
+		let block = BlockId { height: 1, hash: bitcoin::BlockHash::from_byte_array([1; 32]) };
+		let mut tx_update = TxUpdate::default();
+		tx_update.anchors.insert((
+			ConfirmationBlockTime { block_id: block, confirmation_time: 1 },
+			funding.compute_txid(),
+		));
+		tx_update.txs.push(Arc::new(funding));
+		let update = bdk_wallet::Update {
+			tx_update,
+			chain: Some(
+				CheckPoint::from_block_ids([BlockId { height: 0, hash: genesis }, block]).unwrap(),
+			),
+			..Default::default()
+		};
+		node.runtime.block_on(node.wallet.apply_update(update)).unwrap();
+		node
+	}
+
+	#[test]
+	fn retirement_closure_keeps_actual_anchor_fee_bump_signing_and_broadcast_active() {
+		use bitcoin::hashes::Hash;
+		use lightning::events::bump_transaction::{AnchorDescriptor, BumpTransactionEvent};
+		use lightning::ln::chan_utils::{
+			ChannelTransactionParameters, CounterpartyChannelTransactionParameters,
+		};
+		use lightning::sign::{ChannelDerivationParameters, ChannelSigner, SignerProvider};
+		let node = retirement_funded_test_node();
+		let keys_id = [7; 32];
+		let signer = node.keys_manager.derive_channel_signer(keys_id);
+		let counterparty = node.keys_manager.derive_channel_signer([8; 32]);
+		let secp = bitcoin::secp256k1::Secp256k1::new();
+		let funding_outpoint = lightning::chain::transaction::OutPoint {
+			txid: bitcoin::Txid::from_byte_array([12; 32]),
+			index: 0,
+		};
+		let params = ChannelTransactionParameters {
+			holder_pubkeys: signer.pubkeys(&secp), holder_selected_contest_delay: 144,
+			is_outbound_from_holder: true,
+			counterparty_parameters: Some(CounterpartyChannelTransactionParameters { pubkeys: counterparty.pubkeys(&secp), selected_contest_delay: 144 }),
+			funding_outpoint: Some(funding_outpoint), splice_parent_funding_txid: None,
+			channel_type_features: lightning::types::features::ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies(),
+			channel_value_satoshis: 100_000,
+		};
+		let mut anchor = AnchorDescriptor {
+			channel_derivation_parameters: ChannelDerivationParameters {
+				value_satoshis: 100_000,
+				keys_id,
+				transaction_parameters: params,
+			},
+			outpoint: bitcoin::OutPoint::null(),
+			value: bitcoin::Amount::from_sat(330),
+		};
+		let commitment = bitcoin::Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: vec![bitcoin::TxIn {
+				previous_output: bitcoin::OutPoint { txid: funding_outpoint.txid, vout: 0 },
+				..Default::default()
+			}],
+			output: vec![anchor.previous_utxo()],
+		};
+		anchor.outpoint = bitcoin::OutPoint { txid: commitment.compute_txid(), vout: 0 };
+		assert!(node.close_retirement_peer_admission(node.node_id()).unwrap().quiescent);
+		let handler = node.create_event_handler();
+		node.runtime.block_on(async {
+			handler
+				.handle_event(lightning::events::Event::BumpTransaction(
+					BumpTransactionEvent::ChannelClose {
+						channel_id: lightning::ln::types::ChannelId::from_bytes([11; 32]),
+						counterparty_node_id: node.node_id(),
+						claim_id: lightning::chain::ClaimId([13; 32]),
+						package_target_feerate_sat_per_1000_weight: 2500,
+						commitment_tx: commitment.clone(),
+						commitment_tx_fee_satoshis: 0,
+						anchor_descriptor: anchor.clone(),
+						pending_htlcs: Vec::new(),
+					},
+				))
+				.await
+				.unwrap();
+			let package = node.tx_broadcaster.get_broadcast_queue().await.try_recv().unwrap();
+			let transactions = package.into_sorted_transactions().into_inner();
+			assert_eq!(transactions.len(), 2);
+			let child = transactions
+				.iter()
+				.find(|tx| tx.compute_txid() != commitment.compute_txid())
+				.unwrap();
+			assert_eq!(child.input[0].previous_output, anchor.outpoint);
+			assert!(child.input.len() > 1); // Actual confirmed wallet coin selection contributes fees.
+			assert!(child.input.iter().all(|input| !input.witness.is_empty()));
+			assert_eq!(child.output.len(), 1);
+			assert!(child.output[0].value.to_sat() < 100_000);
+		});
+		assert!(node.retirement_peer_quiescence(node.node_id()).unwrap().quiescent);
+	}
+
+	#[test]
+	fn retirement_queued_funding_event_cannot_mutate_wallet_after_closure() {
+		use lightning::util::persist::KVStore;
+		let node = retirement_funded_test_node();
+		let handler = node.create_event_handler();
+		let destination =
+			crate::retirement_identity::signet(&NodeEntropy::from_seed_bytes([9; 64]))
+				.unwrap()
+				.address;
+		assert!(node.close_retirement_peer_admission(node.node_id()).unwrap().quiescent);
+		node.runtime.block_on(async {
+			let snapshot = || async {
+				let mut keys = node.kv_store.list("bdk_wallet", "").await.unwrap();
+				keys.sort();
+				let mut rows = Vec::new();
+				for key in keys {
+					rows.push((
+						key.clone(),
+						node.kv_store.read("bdk_wallet", "", &key).await.unwrap(),
+					));
+				}
+				rows
+			};
+			let before = snapshot().await;
+			assert!(!before.is_empty());
+			let inventory =
+				node.wallet.drain_inventory(|| node.require_drain_quiescence()).await.unwrap();
+			let balances = node.wallet.get_balances(0).unwrap();
+			handler
+				.handle_event(lightning::events::Event::FundingGenerationReady {
+					temporary_channel_id: lightning::ln::types::ChannelId::from_bytes([14; 32]),
+					counterparty_node_id: node.node_id(),
+					channel_value_satoshis: 25_000,
+					output_script: destination.script_pubkey(),
+					user_channel_id: 1,
+				})
+				.await
+				.unwrap();
+			assert_eq!(snapshot().await, before);
+			let after =
+				node.wallet.drain_inventory(|| node.require_drain_quiescence()).await.unwrap();
+			assert_eq!(after.commitment, inventory.commitment);
+			assert_eq!(after.total_sat, 100_000);
+			assert_eq!(node.wallet.get_balances(0).unwrap(), balances);
+			assert!(node.tx_broadcaster.get_broadcast_queue().await.try_recv().is_err());
+			assert!(node.list_channels().is_empty());
+		});
+		assert!(node.retirement_peer_quiescence(node.node_id()).unwrap().quiescent);
+	}
+
+	#[test]
+	fn retirement_native_barrier_preserves_exact_funded_drain_wallet_path() {
+		let node = retirement_funded_test_node();
+		assert_eq!(node.require_drain_quiescence(), Err(crate::drain::DrainError::Obligations));
+		assert!(node.close_retirement_peer_admission(node.node_id()).unwrap().quiescent);
+		let destination =
+			crate::retirement_identity::signet(&NodeEntropy::from_seed_bytes([9; 64]))
+				.unwrap()
+				.address;
+		// Execute the same wallet + native-quiescence callback as Node::bounded_drain,
+		// without starting chain networking or pretending this fixture started a node service.
+		node.runtime.block_on(async {
+			let inventory =
+				node.wallet.drain_inventory(|| node.require_drain_quiescence()).await.unwrap();
+			assert_eq!(inventory.total_sat, 100_000);
+			let result = node
+				.wallet
+				.bounded_drain(
+					crate::drain::DrainRequest {
+						expected_commitment: inventory.commitment,
+						destination: destination.clone(),
+						fee_rate_sat_per_vb: 1,
+						max_fee_rate_sat_per_vb: 10,
+						max_total_fee_sat: 10_000,
+					},
+					|| node.require_drain_quiescence(),
+				)
+				.await
+				.unwrap();
+			let package = node.tx_broadcaster.get_broadcast_queue().await.try_recv().unwrap();
+			let txs = package.into_sorted_transactions().into_inner();
+			assert_eq!(txs.len(), 1);
+			assert_eq!(txs[0].compute_txid(), result.txid);
+			assert_eq!(txs[0].output.len(), 1);
+			assert_eq!(txs[0].output[0].script_pubkey, destination.script_pubkey());
+			assert_eq!(result.output_sat + result.fee_sat, 100_000);
+			assert!(!txs[0].input[0].witness.is_empty());
+		});
 	}
 
 	#[test]

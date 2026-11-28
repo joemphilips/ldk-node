@@ -742,6 +742,13 @@ where
 				output_script,
 				user_channel_id,
 			} => {
+				// This queued event can outlive its peer/channel. Hold admission through all
+				// wallet, store and ChannelManager effects; a closed generation creates no
+				// new funding transaction. A surviving channel remains an explicit obligation.
+				let _retirement_operation = match self.connection_manager.operation() {
+					Ok(operation) => operation,
+					Err(_) => return Ok(()),
+				};
 				// Construct the raw transaction with the output that is paid the amount of the
 				// channel.
 				let confirmation_target = ConfirmationTarget::ChannelFunding;
@@ -1566,6 +1573,23 @@ where
 				is_announced,
 				params: _,
 			} => {
+				let _retirement_operation = match self.connection_manager.operation() {
+					Ok(operation) => operation,
+					Err(_) => {
+						match self.channel_manager.force_close_broadcasting_latest_txn(
+							&temporary_channel_id,
+							&counterparty_node_id,
+							"Retirement admission closed".to_string(),
+						) {
+							Ok(())
+							| Err(lightning::util::errors::APIError::ChannelUnavailable {
+								..
+							}) => {},
+							Err(_) => return Err(ReplayEvent()),
+						}
+						return Ok(());
+					},
+				};
 				if is_announced {
 					if let Err(err) = may_announce_channel(&*self.config) {
 						log_error!(self.logger, "Rejecting inbound announced channel from peer {} due to missing configuration: {}", counterparty_node_id, err);
@@ -1872,7 +1896,9 @@ where
 								})
 						})
 				};
-				if let Some(peer) = peer_to_store {
+				if let (Some(peer), Ok(_retirement_operation)) =
+					(peer_to_store, self.connection_manager.operation())
+				{
 					self.peer_store.add_peer(peer).await.unwrap_or_else(|e| {
 						log_error!(
 							self.logger,

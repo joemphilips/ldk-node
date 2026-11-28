@@ -159,6 +159,7 @@ impl Liquidity {
 		&self, node_id: PublicKey, address: SocketAddress, token: Option<String>,
 		trust_peer_0conf: bool,
 	) -> Result<(), Error> {
+		let _retirement_operation = self.connection_manager.operation()?;
 		{
 			let mut lsp_nodes = self.liquidity_source.lsp_nodes.write().expect("lock");
 			if lsp_nodes.iter().any(|n| n.node_id == node_id) {
@@ -362,6 +363,7 @@ where
 				wallet: self.wallet,
 				channel_manager: self.channel_manager,
 				peer_manager: RwLock::new(None),
+				peer_admission: RwLock::new(None),
 				keys_manager: self.keys_manager,
 				liquidity_manager: Arc::clone(&liquidity_manager),
 				config: self.config.clone(),

@@ -35,6 +35,7 @@ const LDK_DEFAULT_FINAL_CLTV_EXPIRY_DELTA: u32 = 144;
 /// [`Node::spontaneous_payment`]: crate::Node::spontaneous_payment
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct SpontaneousPayment {
+	admission: Arc<crate::peer_admission::PeerAdmission>,
 	runtime: Arc<Runtime>,
 	channel_manager: Arc<ChannelManager>,
 	keys_manager: Arc<KeysManager>,
@@ -46,11 +47,21 @@ pub struct SpontaneousPayment {
 
 impl SpontaneousPayment {
 	pub(crate) fn new(
-		runtime: Arc<Runtime>, channel_manager: Arc<ChannelManager>,
-		keys_manager: Arc<KeysManager>, payment_store: Arc<PaymentStore>, config: Arc<Config>,
-		is_running: Arc<RwLock<bool>>, logger: Arc<Logger>,
+		admission: Arc<crate::peer_admission::PeerAdmission>, runtime: Arc<Runtime>,
+		channel_manager: Arc<ChannelManager>, keys_manager: Arc<KeysManager>,
+		payment_store: Arc<PaymentStore>, config: Arc<Config>, is_running: Arc<RwLock<bool>>,
+		logger: Arc<Logger>,
 	) -> Self {
-		Self { runtime, channel_manager, keys_manager, payment_store, config, is_running, logger }
+		Self {
+			admission,
+			runtime,
+			channel_manager,
+			keys_manager,
+			payment_store,
+			config,
+			is_running,
+			logger,
+		}
 	}
 
 	fn send_inner(
@@ -58,6 +69,7 @@ impl SpontaneousPayment {
 		route_parameters: Option<RouteParametersConfig>, custom_tlvs: Option<Vec<CustomTlvRecord>>,
 		preimage: Option<PaymentPreimage>,
 	) -> Result<PaymentId, Error> {
+		let _retirement_operation = self.admission.enter()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -208,6 +220,7 @@ impl SpontaneousPayment {
 	///
 	/// [`Bolt11Payment::send_probes`]: crate::payment::Bolt11Payment
 	pub fn send_probes(&self, amount_msat: u64, node_id: PublicKey) -> Result<(), Error> {
+		let _retirement_operation = self.admission.enter()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}

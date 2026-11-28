@@ -91,14 +91,17 @@ pub enum DrainError {
 }
 
 impl Node {
-	fn require_drain_quiescence(&self) -> Result<(), DrainError> {
+	pub(crate) fn require_drain_quiescence(&self) -> Result<(), DrainError> {
+		if !self.connection_manager.quiescence().quiescent {
+			return Err(DrainError::Obligations);
+		}
 		if !self.channel_manager.list_channels().is_empty()
 			|| crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config) != 0
 		{
 			return Err(DrainError::Obligations);
 		}
-		// These are observations, not a channel lifecycle lock. External admission fences are
-		// mandatory. Do not use list_balances(): it skips a monitor which cannot be read.
+		// The native monotonic barrier above prevents future peer/public admission; the
+		// coordinator must also retain its persistent external and startup fences. Do not use list_balances(): it skips a monitor which cannot be read.
 		for id in self.chain_monitor.list_monitors() {
 			let monitor =
 				self.chain_monitor.get_monitor(id).map_err(|_| DrainError::Obligations)?;

@@ -93,6 +93,8 @@ mod builder;
 mod chain;
 pub mod config;
 mod connection;
+mod peer_admission;
+pub use peer_admission::PeerQuiescence;
 mod data_store;
 pub mod drain;
 pub mod entropy;
@@ -443,7 +445,6 @@ impl Node {
 
 		if let Some(listening_addresses) = &self.config.listening_addresses {
 			// Setup networking
-			let peer_manager_connection_handler = Arc::clone(&self.peer_manager);
 			let listening_logger = Arc::clone(&self.logger);
 
 			let logger = Arc::clone(&listening_logger);
@@ -491,7 +492,7 @@ impl Node {
 
 			for listener in listeners {
 				let logger = Arc::clone(&listening_logger);
-				let peer_mgr = Arc::clone(&peer_manager_connection_handler);
+				let inbound_connections = Arc::clone(&self.connection_manager);
 				let mut stop_listen = self.stop_sender.subscribe();
 				let runtime = Arc::clone(&self.runtime);
 				self.runtime.spawn_cancellable_background_task(async move {
@@ -512,22 +513,16 @@ impl Node {
 										continue;
 									},
 								};
-								let peer_mgr = Arc::clone(&peer_mgr);
-								let logger = Arc::clone(&logger);
-								runtime.spawn_cancellable_background_task(async move {
-									let tcp_stream = match tcp_stream.into_std() {
-										Ok(tcp_stream) => tcp_stream,
-										Err(e) => {
-											log_error!(logger, "Failed to convert inbound connection: {}", e);
-											return;
-										},
-									};
-									lightning_net_tokio::setup_inbound(
-										Arc::clone(&peer_mgr),
-										tcp_stream,
-									)
-										.await;
-								});
+								let tcp_stream = match tcp_stream.into_std() {
+									Ok(stream) => stream,
+									Err(e) => {
+										log_error!(logger, "Failed to convert inbound connection: {}", e);
+										continue;
+									},
+								};
+								if let Ok(completion) = inbound_connections.setup_inbound(tcp_stream) {
+									runtime.spawn_cancellable_background_task(completion);
+								}
 							}
 						}
 					}
@@ -671,41 +666,7 @@ impl Node {
 				.await;
 		});
 
-		let bump_tx_event_handler = Arc::new(BumpTransactionEventHandler::new(
-			Arc::clone(&self.tx_broadcaster),
-			Arc::new(LdkWallet::new(Arc::clone(&self.wallet), Arc::clone(&self.logger))),
-			Arc::clone(&self.keys_manager),
-			Arc::clone(&self.logger),
-		));
-
-		let static_invoice_store = if let Some(AsyncPaymentsRole::Server) = self.async_payments_role
-		{
-			Some(StaticInvoiceStore::new(Arc::clone(&self.kv_store)))
-		} else {
-			None
-		};
-
-		let event_handler = Arc::new(EventHandler::new(
-			Arc::clone(&self.event_queue),
-			Arc::clone(&self.wallet),
-			bump_tx_event_handler,
-			Arc::clone(&self.channel_manager),
-			Arc::clone(&self.connection_manager),
-			Arc::clone(&self.output_sweeper),
-			Arc::clone(&self.network_graph),
-			Arc::clone(&self.liquidity_source),
-			Arc::clone(&self.payment_store),
-			Arc::clone(&self.forwarding_store),
-			Arc::clone(&self.peer_store),
-			Arc::clone(&self.keys_manager),
-			static_invoice_store,
-			Arc::clone(&self.onion_messenger),
-			self.om_mailbox.clone(),
-			self.prober.clone(),
-			Arc::clone(&self.runtime),
-			Arc::clone(&self.logger),
-			Arc::clone(&self.config),
-		));
+		let event_handler = self.create_event_handler();
 
 		if let Some(prober) = self.prober.clone() {
 			let stop_rx = self.stop_sender.subscribe();
@@ -1081,6 +1042,7 @@ impl Node {
 	#[cfg(not(feature = "uniffi"))]
 	pub fn bolt12_payment(&self) -> Bolt12Payment {
 		Bolt12Payment::new(
+			self.connection_manager.admission(),
 			Arc::clone(&self.runtime),
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.keys_manager),
@@ -1098,6 +1060,7 @@ impl Node {
 	#[cfg(feature = "uniffi")]
 	pub fn bolt12_payment(&self) -> Arc<Bolt12Payment> {
 		Arc::new(Bolt12Payment::new(
+			self.connection_manager.admission(),
 			Arc::clone(&self.runtime),
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.keys_manager),
@@ -1113,6 +1076,7 @@ impl Node {
 	#[cfg(not(feature = "uniffi"))]
 	pub fn spontaneous_payment(&self) -> SpontaneousPayment {
 		SpontaneousPayment::new(
+			self.connection_manager.admission(),
 			Arc::clone(&self.runtime),
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.keys_manager),
@@ -1127,6 +1091,7 @@ impl Node {
 	#[cfg(feature = "uniffi")]
 	pub fn spontaneous_payment(&self) -> Arc<SpontaneousPayment> {
 		Arc::new(SpontaneousPayment::new(
+			self.connection_manager.admission(),
 			Arc::clone(&self.runtime),
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.keys_manager),
@@ -1141,6 +1106,7 @@ impl Node {
 	#[cfg(not(feature = "uniffi"))]
 	pub fn onchain_payment(&self) -> OnchainPayment {
 		OnchainPayment::new(
+			self.connection_manager.admission(),
 			Arc::clone(&self.wallet),
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.config),
@@ -1154,6 +1120,7 @@ impl Node {
 	#[cfg(feature = "uniffi")]
 	pub fn onchain_payment(&self) -> Arc<OnchainPayment> {
 		Arc::new(OnchainPayment::new(
+			self.connection_manager.admission(),
 			Arc::clone(&self.wallet),
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.config),
@@ -1298,6 +1265,7 @@ impl Node {
 			return Err(Error::NotRunning);
 		}
 
+		let _operation = self.connection_manager.operation()?;
 		let peer_info = PeerInfo { node_id, address };
 
 		let con_node_id = peer_info.node_id;
@@ -1317,6 +1285,28 @@ impl Node {
 		}
 
 		Ok(())
+	}
+
+	/// Monotonically closes peer/public payment admission for this exact signet node.
+	/// Call before start when recovering an already-retiring generation. Chain and claim
+	/// processing remain active; a non-quiescent result requires another bounded observation.
+	pub fn close_retirement_peer_admission(
+		&self, expected_node_id: PublicKey,
+	) -> Result<PeerQuiescence, Error> {
+		if self.config.network != bitcoin::Network::Signet || self.node_id() != expected_node_id {
+			return Err(Error::ConnectionFailed);
+		}
+		Ok(self.connection_manager.close_admission())
+	}
+
+	/// Read the current barrier without closing admission or requesting any disconnect.
+	pub fn retirement_peer_quiescence(
+		&self, expected_node_id: PublicKey,
+	) -> Result<PeerQuiescence, Error> {
+		if self.config.network != bitcoin::Network::Signet || self.node_id() != expected_node_id {
+			return Err(Error::ConnectionFailed);
+		}
+		Ok(self.connection_manager.quiescence())
 	}
 
 	/// Disconnects the peer with the given node id.
@@ -1346,6 +1336,7 @@ impl Node {
 		push_to_counterparty_msat: Option<u64>, channel_config: Option<ChannelConfig>,
 		announce_for_forwarding: bool, disable_counterparty_reserve: bool,
 	) -> Result<UserChannelId, Error> {
+		let _operation = self.connection_manager.operation()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -1715,6 +1706,7 @@ impl Node {
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		splice_amount_sats: FundingAmount,
 	) -> Result<(), Error> {
+		let _retirement_operation = self.connection_manager.operation()?;
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
@@ -1896,6 +1888,7 @@ impl Node {
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
 		splice_amount_sats: u64,
 	) -> Result<(), Error> {
+		let _retirement_operation = self.connection_manager.operation()?;
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
@@ -1977,6 +1970,7 @@ impl Node {
 	pub fn bump_channel_funding_fee(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 	) -> Result<(), Error> {
+		let _retirement_operation = self.connection_manager.operation()?;
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
@@ -2172,6 +2166,7 @@ impl Node {
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		channel_config: ChannelConfig,
 	) -> Result<(), Error> {
+		let _retirement_operation = self.connection_manager.operation()?;
 		let open_channels: Vec<LdkChannelDetails> =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
@@ -2199,6 +2194,7 @@ impl Node {
 
 	/// Remove the payment with the given id from the store.
 	pub fn remove_payment(&self, payment_id: &PaymentId) -> Result<(), Error> {
+		let _retirement_operation = self.connection_manager.operation()?;
 		self.runtime.block_on(self.wallet.remove_payment(payment_id))
 	}
 
@@ -2658,5 +2654,45 @@ mod tests {
 		assert_eq!(new.latest_fee_rate_cache_update_timestamp, Some(1_200));
 		assert_eq!(new.latest_pathfinding_scores_sync_timestamp, Some(1_300));
 		assert_eq!(new.latest_node_announcement_broadcast_timestamp, Some(2_000));
+	}
+}
+
+impl Node {
+	fn create_event_handler(&self) -> Arc<EventHandler<Arc<Logger>>> {
+		let bump_tx_event_handler = Arc::new(BumpTransactionEventHandler::new(
+			Arc::clone(&self.tx_broadcaster),
+			Arc::new(LdkWallet::new(Arc::clone(&self.wallet), Arc::clone(&self.logger))),
+			Arc::clone(&self.keys_manager),
+			Arc::clone(&self.logger),
+		));
+
+		let static_invoice_store = if let Some(AsyncPaymentsRole::Server) = self.async_payments_role
+		{
+			Some(StaticInvoiceStore::new(Arc::clone(&self.kv_store)))
+		} else {
+			None
+		};
+
+		Arc::new(EventHandler::new(
+			Arc::clone(&self.event_queue),
+			Arc::clone(&self.wallet),
+			bump_tx_event_handler,
+			Arc::clone(&self.channel_manager),
+			Arc::clone(&self.connection_manager),
+			Arc::clone(&self.output_sweeper),
+			Arc::clone(&self.network_graph),
+			Arc::clone(&self.liquidity_source),
+			Arc::clone(&self.payment_store),
+			Arc::clone(&self.forwarding_store),
+			Arc::clone(&self.peer_store),
+			Arc::clone(&self.keys_manager),
+			static_invoice_store,
+			Arc::clone(&self.onion_messenger),
+			self.om_mailbox.clone(),
+			self.prober.clone(),
+			Arc::clone(&self.runtime),
+			Arc::clone(&self.logger),
+			Arc::clone(&self.config),
+		))
 	}
 }

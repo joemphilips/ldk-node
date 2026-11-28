@@ -94,6 +94,7 @@ pub struct PayerProofOptions {
 /// [`Node::bolt12_payment`]: crate::Node::bolt12_payment
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct Bolt12Payment {
+	admission: Arc<crate::peer_admission::PeerAdmission>,
 	runtime: Arc<Runtime>,
 	channel_manager: Arc<ChannelManager>,
 	keys_manager: Arc<KeysManager>,
@@ -106,12 +107,13 @@ pub struct Bolt12Payment {
 
 impl Bolt12Payment {
 	pub(crate) fn new(
-		runtime: Arc<Runtime>, channel_manager: Arc<ChannelManager>,
-		keys_manager: Arc<KeysManager>, payment_store: Arc<PaymentStore>, config: Arc<Config>,
-		is_running: Arc<RwLock<bool>>, logger: Arc<Logger>,
-		async_payments_role: Option<AsyncPaymentsRole>,
+		admission: Arc<crate::peer_admission::PeerAdmission>, runtime: Arc<Runtime>,
+		channel_manager: Arc<ChannelManager>, keys_manager: Arc<KeysManager>,
+		payment_store: Arc<PaymentStore>, config: Arc<Config>, is_running: Arc<RwLock<bool>>,
+		logger: Arc<Logger>, async_payments_role: Option<AsyncPaymentsRole>,
 	) -> Self {
 		Self {
+			admission,
 			runtime,
 			channel_manager,
 			keys_manager,
@@ -127,6 +129,7 @@ impl Bolt12Payment {
 		&self, offer: &Offer, amount_msat: u64, quantity: Option<u64>, payer_note: Option<String>,
 		route_parameters: Option<RouteParametersConfig>, hrn: Option<HumanReadableName>,
 	) -> Result<PaymentId, Error> {
+		let _retirement_operation = self.admission.enter()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -237,6 +240,7 @@ impl Bolt12Payment {
 	pub(crate) fn receive_inner(
 		&self, amount_msat: u64, description: &str, expiry_secs: Option<u32>, quantity: Option<u64>,
 	) -> Result<LdkOffer, Error> {
+		let _retirement_operation = self.admission.enter()?;
 		let mut offer_builder = self.channel_manager.create_offer_builder().map_err(|e| {
 			log_error!(self.logger, "Failed to create offer builder: {:?}", e);
 			Error::OfferCreationFailed
@@ -302,6 +306,7 @@ impl Bolt12Payment {
 		&self, offer: &Offer, quantity: Option<u64>, payer_note: Option<String>,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
+		let _retirement_operation = self.admission.enter()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -546,6 +551,7 @@ impl Bolt12Payment {
 	/// [`Refund`]: lightning::offers::refund::Refund
 	/// [`Bolt12Invoice`]: lightning::offers::invoice::Bolt12Invoice
 	pub fn request_refund_payment(&self, refund: &Refund) -> Result<Bolt12Invoice, Error> {
+		let _retirement_operation = self.admission.enter()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -569,6 +575,7 @@ impl Bolt12Payment {
 		&self, amount_msat: u64, expiry_secs: u32, quantity: Option<u64>,
 		payer_note: Option<String>, route_parameters: Option<RouteParametersConfig>,
 	) -> Result<Refund, Error> {
+		let _retirement_operation = self.admission.enter()?;
 		let payment_id = PaymentId(self.keys_manager.get_secure_random_bytes());
 
 		let absolute_expiry = (SystemTime::now() + Duration::from_secs(expiry_secs as u64))
@@ -640,6 +647,7 @@ impl Bolt12Payment {
 	/// [`StaticInvoice`]: lightning::offers::static_invoice::StaticInvoice
 	/// [`Offer`]: lightning::offers::offer::Offer
 	pub fn receive_async(&self) -> Result<Offer, Error> {
+		let _retirement_operation = self.admission.enter()?;
 		self.channel_manager
 			.get_async_receive_offer()
 			.map(maybe_wrap)
@@ -659,6 +667,7 @@ impl Bolt12Payment {
 	pub fn set_paths_to_static_invoice_server(
 		&self, paths: Vec<BlindedMessagePath>,
 	) -> Result<(), Error> {
+		let _retirement_operation = self.admission.enter()?;
 		self.channel_manager
 			.set_paths_to_static_invoice_server(paths)
 			.or(Err(Error::InvalidBlindedPaths))
@@ -689,6 +698,7 @@ impl Bolt12Payment {
 	/// [`Offer`]: lightning::offers::offer::Offer
 	/// [`StaticInvoice`]: lightning::offers::static_invoice::StaticInvoice
 	pub fn set_paths_to_static_invoice_server(&self, paths: Vec<u8>) -> Result<(), Error> {
+		let _retirement_operation = self.admission.enter()?;
 		let decoded_paths = <Vec<BlindedMessagePath> as Readable>::read(&mut &paths[..])
 			.or(Err(Error::InvalidBlindedPaths))?;
 

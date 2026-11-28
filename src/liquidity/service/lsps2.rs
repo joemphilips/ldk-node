@@ -42,6 +42,7 @@ where
 	pub(crate) wallet: Arc<Wallet>,
 	pub(crate) channel_manager: Arc<ChannelManager>,
 	pub(crate) peer_manager: RwLock<Option<Weak<PeerManager>>>,
+	pub(crate) peer_admission: RwLock<Option<Arc<crate::peer_admission::PeerAdmission>>>,
 	pub(crate) keys_manager: Arc<KeysManager>,
 	pub(crate) liquidity_manager: Arc<LiquidityManager>,
 	pub(crate) config: Arc<Config>,
@@ -112,6 +113,10 @@ impl<L: Deref> LSPS2ServiceLiquiditySource<L>
 where
 	L::Target: LdkLogger,
 {
+	pub(crate) fn set_peer_admission(&self, admission: Arc<crate::peer_admission::PeerAdmission>) {
+		*self.peer_admission.write().expect("lock") = Some(admission);
+	}
+
 	pub(crate) fn set_peer_manager(&self, peer_manager: Weak<PeerManager>) {
 		*self.peer_manager.write().expect("lock") = Some(peer_manager);
 	}
@@ -407,6 +412,12 @@ where
 				user_channel_id,
 				intercept_scid: _,
 			} => {
+				// A queued LSPS event must not create a new channel after admission closed.
+				let admission = self.peer_admission.read().expect("lock").clone();
+				let _retirement_operation = match admission.and_then(|gate| gate.enter().ok()) {
+					Some(operation) => operation,
+					None => return,
+				};
 				if self.liquidity_manager.lsps2_service_handler().is_none() {
 					log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as LSPS2 liquidity service was not configured.",);
 					return;

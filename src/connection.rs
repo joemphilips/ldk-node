@@ -15,6 +15,7 @@ use lightning::ln::msgs::SocketAddress;
 
 use crate::config::TorConfig;
 use crate::logger::{log_debug, log_error, log_info, LdkLogger};
+use crate::peer_admission::{Operation, PeerAdmission, PeerQuiescence};
 use crate::types::{KeysManager, PeerManager};
 use crate::Error;
 
@@ -56,6 +57,7 @@ where
 	L::Target: LdkLogger,
 {
 	pending_connections: PendingConnections,
+	admission: Arc<PeerAdmission>,
 	peer_manager: Arc<PeerManager>,
 	tor_proxy_config: Option<TorConfig>,
 	keys_manager: Arc<KeysManager>,
@@ -72,12 +74,50 @@ where
 	) -> Self {
 		let pending_connections = Mutex::new(HashMap::new());
 
-		Self { pending_connections, peer_manager, tor_proxy_config, keys_manager, logger }
+		Self {
+			pending_connections,
+			admission: Arc::new(PeerAdmission::default()),
+			peer_manager,
+			tor_proxy_config,
+			keys_manager,
+			logger,
+		}
+	}
+
+	pub(crate) fn operation(&self) -> Result<Operation, Error> {
+		self.admission.enter()
+	}
+
+	pub(crate) fn admission(&self) -> Arc<PeerAdmission> {
+		Arc::clone(&self.admission)
+	}
+
+	pub(crate) fn close_admission(&self) -> PeerQuiescence {
+		self.admission.close();
+		self.admission.observe(|| self.peer_manager.disconnect_all_peers())
+	}
+
+	pub(crate) fn quiescence(&self) -> PeerQuiescence {
+		self.admission.snapshot()
+	}
+
+	pub(crate) fn setup_inbound(
+		&self, stream: std::net::TcpStream,
+	) -> Result<impl std::future::Future<Output = ()> + Send + 'static, Error> {
+		let operation = self.operation()?;
+		let transport = operation.transport();
+		let completion = lightning_net_tokio::setup_inbound(Arc::clone(&self.peer_manager), stream);
+		// Registration above is synchronous. Only its actual completion permits transport release.
+		Ok(async move {
+			completion.await;
+			transport.complete();
+		})
 	}
 
 	pub(crate) async fn connect_peer_if_necessary(
 		&self, node_id: PublicKey, addr: SocketAddress,
 	) -> Result<(), Error> {
+		let _operation = self.operation()?;
 		if self.peer_manager.peer_by_node_id(&node_id).is_some() {
 			return Ok(());
 		}
@@ -92,6 +132,7 @@ where
 	pub(crate) async fn do_connect_peer(
 		&self, node_id: PublicKey, addr: SocketAddress,
 	) -> Result<(), Error> {
+		let operation = self.operation()?;
 		// If another task is already connecting, subscribe to its result instead of starting a
 		// duplicate attempt.
 		if let Some(pending_connection_ready_receiver) =
@@ -106,14 +147,14 @@ where
 
 		let mut pending_connection =
 			PendingConnectionGuard::new(&self.pending_connections, node_id);
-		let res = self.do_connect_peer_internal(node_id, addr).await;
+		let res = self.do_connect_peer_internal(node_id, addr, &operation).await;
 		self.propagate_result_to_subscribers(&node_id, res);
 		pending_connection.disarm();
 		res
 	}
 
 	async fn do_connect_peer_internal(
-		&self, node_id: PublicKey, addr: SocketAddress,
+		&self, node_id: PublicKey, addr: SocketAddress, operation: &Operation,
 	) -> Result<(), Error> {
 		log_info!(self.logger, "Connecting to peer: {}@{}", node_id, addr);
 
@@ -168,7 +209,9 @@ where
 						proxy_addr,
 						Arc::clone(&self.keys_manager),
 					);
-					res = self.await_connection(connection_future, node_id, addr.clone()).await;
+					res = self
+						.await_connection(connection_future, node_id, addr.clone(), operation)
+						.await;
 					if res.is_ok() {
 						if had_failures {
 							log_info!(
@@ -217,7 +260,9 @@ where
 						node_id,
 						socket_addr,
 					);
-					res = self.await_connection(connection_future, node_id, addr.clone()).await;
+					res = self
+						.await_connection(connection_future, node_id, addr.clone(), operation)
+						.await;
 					if res.is_ok() {
 						if had_failures {
 							log_info!(
@@ -243,15 +288,22 @@ where
 	}
 
 	async fn await_connection<F, CF>(
-		&self, connection_future: F, node_id: PublicKey, addr: SocketAddress,
+		&self, connection_future: F, node_id: PublicKey, addr: SocketAddress, operation: &Operation,
 	) -> Result<(), Error>
 	where
 		F: std::future::Future<Output = Option<CF>>,
-		CF: std::future::Future<Output = ()>,
+		CF: std::future::Future<Output = ()> + Send + 'static,
 	{
+		let transport = operation.transport();
 		match connection_future.await {
-			Some(connection_closed_future) => {
-				let mut connection_closed_future = Box::pin(connection_closed_future);
+			Some(connection_completion) => {
+				let (completed, mut connection_closed_future) = tokio::sync::oneshot::channel();
+				// The handshake caller returning must not discard the transport lifetime observer.
+				tokio::spawn(async move {
+					connection_completion.await;
+					transport.complete();
+					let _ = completed.send(());
+				});
 				loop {
 					tokio::select! {
 						_ = &mut connection_closed_future => {
@@ -268,6 +320,7 @@ where
 				}
 			},
 			None => {
+				transport.complete();
 				log_error!(self.logger, "Failed to connect to peer: {}@{}", node_id, addr);
 				Err(Error::ConnectionFailed)
 			},

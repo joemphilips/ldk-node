@@ -745,6 +745,7 @@ impl ProbingStrategy for RandomWalkStrategy {
 
 /// Periodically dispatches probes according to a [`ProbingStrategy`].
 pub struct Prober {
+	pub(crate) admission: Arc<crate::peer_admission::PeerAdmission>,
 	pub(crate) channel_manager: Arc<ChannelManager>,
 	pub(crate) logger: Arc<Logger>,
 	/// The strategy that decides what to probe.
@@ -814,6 +815,10 @@ pub(crate) async fn run_prober(prober: Arc<Prober>, mut stop_rx: tokio::sync::wa
 				return;
 			}
 			_ = ticker.tick() => {
+				let _retirement_operation = match prober.admission.enter() {
+					Ok(operation) => operation,
+					Err(_) => continue,
+				};
 				let path = match prober.strategy.next_probe() {
 					Some(p) => p,
 					None => continue,

@@ -44,6 +44,7 @@ macro_rules! maybe_map_fee_rate_opt {
 /// [`Node::onchain_payment`]: crate::Node::onchain_payment
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct OnchainPayment {
+	admission: Arc<crate::peer_admission::PeerAdmission>,
 	wallet: Arc<Wallet>,
 	channel_manager: Arc<ChannelManager>,
 	config: Arc<Config>,
@@ -54,15 +55,17 @@ pub struct OnchainPayment {
 
 impl OnchainPayment {
 	pub(crate) fn new(
-		wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>, config: Arc<Config>,
-		is_running: Arc<RwLock<bool>>, runtime: Arc<Runtime>, logger: Arc<Logger>,
+		admission: Arc<crate::peer_admission::PeerAdmission>, wallet: Arc<Wallet>,
+		channel_manager: Arc<ChannelManager>, config: Arc<Config>, is_running: Arc<RwLock<bool>>,
+		runtime: Arc<Runtime>, logger: Arc<Logger>,
 	) -> Self {
-		Self { wallet, channel_manager, config, is_running, runtime, logger }
+		Self { admission, wallet, channel_manager, config, is_running, runtime, logger }
 	}
 
 	pub(crate) async fn send_to_address_inner(
 		&self, address: &bitcoin::Address, amount_sats: u64, fee_rate: Option<bitcoin::FeeRate>,
 	) -> Result<Txid, Error> {
+		let _retirement_operation = self.admission.enter()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -79,6 +82,7 @@ impl OnchainPayment {
 impl OnchainPayment {
 	/// Retrieve a new on-chain/funding address.
 	pub fn new_address(&self) -> Result<Address, Error> {
+		let _retirement_operation = self.admission.enter()?;
 		let funding_address = self.runtime.block_on(self.wallet.get_new_address())?;
 		log_info!(self.logger, "Generated new funding address: {}", funding_address);
 		Ok(funding_address)
@@ -118,6 +122,7 @@ impl OnchainPayment {
 	pub fn send_all_to_address(
 		&self, address: &bitcoin::Address, retain_reserves: bool, fee_rate: Option<FeeRate>,
 	) -> Result<Txid, Error> {
+		let _retirement_operation = self.admission.enter()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -151,6 +156,7 @@ impl OnchainPayment {
 	pub fn bump_fee_rbf(
 		&self, payment_id: PaymentId, fee_rate: Option<FeeRate>,
 	) -> Result<Txid, Error> {
+		let _retirement_operation = self.admission.enter()?;
 		let cur_anchor_reserve_sats =
 			crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
 		let fee_rate_opt = maybe_map_fee_rate_opt!(fee_rate);
