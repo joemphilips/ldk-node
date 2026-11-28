@@ -150,6 +150,11 @@ where
 		Ok(package)
 	}
 
+	/// A bounded drain must not claim successful enqueue when the queue is full or closed.
+	pub(crate) fn try_broadcast_unclassified_transaction(&self, tx: Transaction) -> Result<(), ()> {
+		self.queue_sender.try_send(BroadcastPackage::unclassified(tx)).map_err(|_| ())
+	}
+
 	pub(crate) fn broadcast_unclassified_transaction(&self, tx: Transaction) {
 		self.queue_sender.try_send(BroadcastPackage::unclassified(tx)).unwrap_or_else(|e| {
 			log_error!(self.logger, "Failed to broadcast transactions: {}", e);

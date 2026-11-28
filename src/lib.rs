@@ -94,6 +94,7 @@ mod chain;
 pub mod config;
 mod connection;
 mod data_store;
+pub mod drain;
 pub mod entropy;
 mod error;
 mod event;

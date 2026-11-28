@@ -5,6 +5,8 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
+mod drain;
+
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::ops::Deref;
@@ -2730,13 +2732,13 @@ mod tests {
 
 	/// An in-memory store whose writes can be made to fail on demand.
 	#[derive(Clone)]
-	struct FailSwitchStore {
+	pub(super) struct FailSwitchStore {
 		inner: Arc<InMemoryStore>,
-		fail_writes: Arc<AtomicBool>,
+		pub(super) fail_writes: Arc<AtomicBool>,
 	}
 
 	impl FailSwitchStore {
-		fn new() -> Self {
+		pub(super) fn new() -> Self {
 			Self {
 				inner: Arc::new(InMemoryStore::new()),
 				fail_writes: Arc::new(AtomicBool::new(false)),
@@ -2796,7 +2798,7 @@ mod tests {
 
 	/// Constructs a `Wallet` around the given store, either creating a fresh BDK wallet or
 	/// loading the one the store already holds.
-	async fn new_test_wallet(store: Arc<DynStore>, load_existing: bool) -> Arc<Wallet> {
+	pub(super) async fn new_test_wallet(store: Arc<DynStore>, load_existing: bool) -> Arc<Wallet> {
 		let logger = Arc::new(Logger::new_log_facade());
 		let mut config = Config::default();
 		config.network = Network::Regtest;
