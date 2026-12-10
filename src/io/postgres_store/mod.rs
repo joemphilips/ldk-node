@@ -46,7 +46,7 @@ const PAGE_SIZE: usize = 50;
 const INTERNAL_RUNTIME_WORKERS: usize = 2;
 
 const NODE_LEASE_DURATION: Duration = Duration::from_secs(30);
-const NODE_LEASE_RENEWAL_INTERVAL: Duration = Duration::from_secs(10);
+const NODE_LEASE_RENEWAL_INTERVAL: Duration = Duration::from_secs(5);
 const NODE_LEASE_RENEWAL_TIMEOUT: Duration = Duration::from_secs(10);
 // Renewal stops the node this long before the lease can expire. The margin absorbs a rate difference
 // between the local monotonic clock and the database clock, and the time to stop the process.
@@ -140,11 +140,21 @@ fn handle_runtime_task_result<T>(
 /// Maintains an internal runtime for the underlying tokio-postgres connection drivers.
 /// Each instance exclusively leases its configured KV table and checks the lease within each KV
 /// mutation transaction. Only the background renewal task extends the lease.
-/// Lease rejection panics in the calling task. The background renewal task retries failed or
-/// timed-out attempts. It panics when a renewal finds the lease lost, or when no renewal succeeds
-/// before a safety margin ahead of the earliest possible lease expiry. Applications must set
-/// `panic = "abort"` in their own Cargo profiles so these panics terminate the process. Recovery
-/// requires restarting the process and constructing a fresh node from persisted state.
+/// Lease rejection panics in the calling task. The background renewal task renews the lease every
+/// 5 seconds and retries failed or timed-out attempts. It panics when a renewal finds the lease
+/// lost. It also panics when no renewal succeeds within 25 seconds of the start of the last
+/// successful renewal, which is 5 seconds before the lease can expire. Thus a database stall stops
+/// the process after about 20 to 25 seconds, depending on when the stall starts. Applications must
+/// set `panic = "abort"` in their own Cargo profiles so these panics terminate the process.
+/// Recovery requires restarting the process and constructing a fresh node from persisted state.
+///
+/// The 5 second margin covers a bounded rate difference between the local and database clocks, and
+/// the time to stop the process. It does not cover a forward step of the database clock, a host
+/// pause that `CLOCK_MONOTONIC` does not count, a starved store runtime, or a log write that
+/// blocks. In those cases the process can outlive its database lease by a few seconds. The lease
+/// check in each KV mutation statement still prevents a second writer. If the setup transaction
+/// commits 25 seconds or more after its lease acquisition starts, the first renewal panics. After
+/// 24 seconds, the first renewal panics unless its first attempt succeeds.
 ///
 /// [PostgreSQL]: https://www.postgresql.org
 pub struct PostgresStore {
@@ -1418,6 +1428,31 @@ mod tests {
 			.expect("background renewal must warn before the lease can expire")
 	}
 
+	// Awaits the renewal panic. The last successful renewal or the acquisition started between
+	// `first_start` and `last_start`, and the safety deadline is 25 s after that start. The tolerance
+	// is 2 s early, for a final retry skipped with 1 s or less left, and 3 s late, for scheduling
+	// delay under load.
+	async fn deadline_panic(
+		renewal_task: &mut tokio::task::JoinHandle<()>, first_start: std::time::Instant,
+		last_start: std::time::Instant,
+	) -> String {
+		let error =
+			tokio::time::timeout(NODE_LEASE_DURATION + Duration::from_secs(5), renewal_task)
+				.await
+				.expect("background renewal must stop the node before the lease can expire")
+				.expect_err("background renewal must panic without a successful renewal");
+		let panicked = std::time::Instant::now();
+		// The 30 s lease minus the 5 s margin, fixed here so that a changed constant fails the test.
+		let safe = Duration::from_secs(25);
+		let early = panicked.duration_since(first_start);
+		assert!(early > safe - Duration::from_secs(2), "panicked {early:?} after the first start");
+		let late = panicked.duration_since(last_start);
+		assert!(late < safe + Duration::from_secs(3), "panicked {late:?} after the last start");
+		let message = panic_message(error);
+		assert!(message.contains("did not succeed before the safety deadline"), "{message}");
+		message
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn test_background_renewal_retries_after_timed_out_attempt() {
 		let (mut store, mut warnings) =
@@ -1449,22 +1484,18 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn test_background_renewal_panics_before_lease_expiry() {
+		let created = std::time::Instant::now();
 		let (mut store, mut warnings) =
 			create_logged_test_store("test_pg_background_lease_deadline").await;
 		let lease_table = store.inner.node_lease_table_name_sql.clone();
 		let client = make_config_connection(&store.inner.config, &store.inner.tls).await.unwrap();
-		// Exhaust the pool so that every attempt times out while it waits for a connection.
+		// Exhaust the pool so that every attempt times out while it waits for a connection. No
+		// renewal that starts after this point can succeed.
 		let first = store.inner.pool.connections[0].lock().await;
 		let second = store.inner.pool.connections[1].lock().await;
-		let error = tokio::time::timeout(
-			NODE_LEASE_DURATION + Duration::from_secs(5),
-			&mut Arc::get_mut(&mut store.resources).unwrap().lease_renewal_task,
-		)
-		.await
-		.expect("background renewal must stop the node before the lease can expire")
-		.expect_err("background renewal must panic without a successful renewal");
-		let message = panic_message(error);
-		assert!(message.contains("did not succeed before the safety deadline"), "{message}");
+		let blocked = std::time::Instant::now();
+		let task = &mut Arc::get_mut(&mut store.resources).unwrap().lease_renewal_task;
+		deadline_panic(task, created, blocked).await;
 		// The node stopped while the lease of its last successful renewal was still valid.
 		let sql = format!("SELECT expires_at > clock_timestamp() FROM {lease_table} WHERE id = 1");
 		assert!(client.query_one(&sql, &[]).await.unwrap().get::<_, bool>(0));
@@ -1476,6 +1507,49 @@ mod tests {
 		// The panicked renewal task cannot release its lease during shutdown.
 		store.inner.release_node_lease().await.unwrap();
 		cleanup_store(&store).await;
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn test_background_renewal_retries_failed_attempts_until_deadline() {
+		let table_name = "test_pg_background_lease_error";
+		let lease_table = sql_node_lease_table_identifier(table_name).unwrap();
+		let mut config: Config = test_connection_string().parse().unwrap();
+		if config.get_dbname().is_none() {
+			config.dbname(DEFAULT_DB_NAME);
+		}
+		let tls = PgTlsConnector::Plain;
+		PostgresStoreInner::create_database_if_not_exists(&config, &tls, None).await.unwrap();
+		let client = make_config_connection(&config, &tls).await.unwrap();
+		// Remove the lease, trigger and function of an interrupted run, so that acquisition succeeds.
+		let sql = format!(
+			"DROP TABLE IF EXISTS {lease_table}; DROP FUNCTION IF EXISTS test_pg_lease_error() CASCADE"
+		);
+		client.batch_execute(&sql).await.unwrap();
+		let created = std::time::Instant::now();
+		let (mut store, mut warnings) = create_logged_test_store(table_name).await;
+		// Each renewal UPDATE fails at once. KV mutations do not update the lease row.
+		let sql = format!(
+			"CREATE OR REPLACE FUNCTION test_pg_lease_error() RETURNS trigger LANGUAGE plpgsql
+			AS $$ BEGIN RAISE EXCEPTION 'injected renewal error'; END $$;
+			CREATE TRIGGER fail_renewal BEFORE UPDATE ON {lease_table}
+			FOR EACH ROW EXECUTE FUNCTION test_pg_lease_error()"
+		);
+		client.batch_execute(&sql).await.unwrap();
+		let blocked = std::time::Instant::now();
+		let task = &mut Arc::get_mut(&mut store.resources).unwrap().lease_renewal_task;
+		// The error text of tokio-postgres omits the server message.
+		let message = deadline_panic(task, created, blocked).await;
+		assert!(message.contains("Failed to renew node lease: db error"), "{message}");
+		// Each failed attempt warns and is retried after 1 s, until the deadline.
+		let mut failed_attempts = 0;
+		while let Ok(warning) = warnings.try_recv() {
+			assert!(warning.contains("Failed to renew node lease: db error"), "{warning}");
+			failed_attempts += 1;
+		}
+		assert!(failed_attempts >= 10, "only {failed_attempts} failed attempts were retried");
+		store.inner.release_node_lease().await.unwrap();
+		cleanup_store(&store).await;
+		client.batch_execute("DROP FUNCTION test_pg_lease_error() CASCADE").await.unwrap();
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
