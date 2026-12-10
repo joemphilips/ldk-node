@@ -745,7 +745,8 @@ impl NodeBuilder {
 	///
 	/// This acquires an exclusive lease for the selected KV table before reading persisted node
 	/// state. Nodes may share a database when each node identity uses a distinct `kv_table_name`.
-	/// Detected lease loss or failed or timed-out background renewals panic. Applications must set
+	/// Detected lease loss panics. Background renewal retries failed or timed-out attempts and panics
+	/// when no renewal succeeds before a safety margin ahead of lease expiry. Applications must set
 	/// `panic = "abort"` in their own Cargo profiles so these panics terminate the process. Recovery
 	/// requires restarting the process and constructing a fresh node from persisted state.
 	///
@@ -1348,7 +1349,8 @@ impl Builder {
 	///
 	/// This acquires an exclusive lease for the selected KV table before reading persisted node
 	/// state. Nodes may share a database when each node identity uses a distinct `kv_table_name`.
-	/// Detected lease loss or failed or timed-out background renewals panic. Applications must set
+	/// Detected lease loss panics. Background renewal retries failed or timed-out attempts and panics
+	/// when no renewal succeeds before a safety margin ahead of lease expiry. Applications must set
 	/// `panic = "abort"` in their own Cargo profiles so these panics terminate the process. Recovery
 	/// requires restarting the process and constructing a fresh node from persisted state.
 	///
