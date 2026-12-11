@@ -183,12 +183,12 @@ fn lease_watchdog_abort_time(safety_deadline: tokio::time::Instant) -> std::time
 struct LeaseWatchdog {
 	// `None` after the store stops the watchdog.
 	abort_at: Mutex<Option<std::time::Instant>>,
-	stopped: Condvar,
+	changed: Condvar,
 }
 
 impl LeaseWatchdog {
 	fn new(abort_at: std::time::Instant) -> Self {
-		Self { abort_at: Mutex::new(Some(abort_at)), stopped: Condvar::new() }
+		Self { abort_at: Mutex::new(Some(abort_at)), changed: Condvar::new() }
 	}
 
 	fn start(
@@ -214,8 +214,8 @@ impl LeaseWatchdog {
 			if now >= due {
 				return true;
 			}
-			// A postponed abort time takes effect when this wait ends.
-			let wait = self.stopped.wait_timeout(abort_at, due - now);
+			// A postponed abort time takes effect when this wait ends. An earlier one wakes it.
+			let wait = self.changed.wait_timeout(abort_at, due - now);
 			abort_at = wait.unwrap_or_else(PoisonError::into_inner).0;
 		}
 		false
@@ -227,9 +227,16 @@ impl LeaseWatchdog {
 		}
 	}
 
+	fn advance(&self, abort_at: std::time::Instant) {
+		if let Some(due) = self.abort_at.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+			*due = abort_at.min(*due);
+		}
+		self.changed.notify_one();
+	}
+
 	fn stop(&self) {
 		*self.abort_at.lock().unwrap_or_else(PoisonError::into_inner) = None;
-		self.stopped.notify_one();
+		self.changed.notify_one();
 	}
 }
 
@@ -240,9 +247,10 @@ impl LeaseWatchdog {
 /// mutation transaction. Only the background renewal task extends the lease.
 /// Lease rejection panics in the calling task. The background renewal task renews the lease every
 /// 5 seconds and retries failed or timed-out attempts. It panics when a renewal finds the lease
-/// lost. It also panics when no renewal succeeds within 25 seconds of the start of the last
-/// successful renewal, which is 5 seconds before the lease can expire. Thus a database stall stops
-/// the process after about 20 to 25 seconds, depending on when the stall starts. Applications must
+/// lost, and a watchdog thread aborts the process 1 second later if it still runs. It also panics
+/// when no renewal succeeds within 25 seconds of the start of the last successful renewal, which
+/// is 5 seconds before the lease can expire. Thus a database stall stops the process after about
+/// 20 to 25 seconds, depending on when the stall starts. Applications must
 /// set `panic = "abort"` in their own Cargo profiles so these panics terminate the process. If the
 /// process still runs 1 second after that deadline, for example because a log write blocks the
 /// renewal task or the store runtime starves, a watchdog thread aborts it without a log line.
@@ -429,9 +437,13 @@ impl PostgresStore {
 							failed_attempts = 0;
 							continue;
 						},
-						Ok(Ok(_)) => panic!(
-							"PostgreSQL node lease was lost; continuing may corrupt node state"
-						),
+						Ok(Ok(_)) => {
+							// The panic hook can block on a log write. The grace lets a hook that does
+							// not block write the panic line before the watchdog aborts the process.
+							let abort_at = std::time::Instant::now() + NODE_LEASE_WATCHDOG_GRACE;
+							renewal_watchdog.advance(abort_at);
+							panic!("PostgreSQL node lease was lost; continuing may corrupt node state")
+						},
 						Ok(Err(e)) => e.to_string(),
 						Err(_) => format!("timed out after {} ms", elapsed.as_millis()),
 					};
@@ -1917,6 +1929,50 @@ mod tests {
 		assert!(std::time::Instant::now() < abort_at);
 		watchdog.postpone(abort_at);
 		assert!(!watchdog.wait_until_due());
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn test_lease_loss_brings_the_watchdog_forward() {
+		let (sender, aborted) = tokio::sync::oneshot::channel();
+		let mut store = PostgresStore::new_with_watchdog_abort(
+			test_connection_string(),
+			None,
+			Some("test_pg_lease_loss_watchdog".to_string()),
+			None,
+			None,
+			Box::new(move || {
+				let _ = sender.send(std::time::Instant::now());
+			}),
+		)
+		.await
+		.unwrap();
+		let before_loss = std::time::Instant::now();
+		expire_lease(&store).await;
+		let renewal_task = &mut Arc::get_mut(&mut store.resources).unwrap().lease_renewal_task;
+		let error = tokio::time::timeout(
+			NODE_LEASE_RENEWAL_INTERVAL + NODE_LEASE_RENEWAL_TIMEOUT + Duration::from_secs(5),
+			renewal_task,
+		)
+		.await
+		.expect("background renewal must detect lease loss")
+		.expect_err("background renewal must panic on lease loss");
+		let after_panic = std::time::Instant::now();
+		let message = panic_message(error);
+		assert!(message.contains("PostgreSQL node lease was lost"), "{message}");
+		// The abort follows the panic by the grace time, so that a panic hook that does not block
+		// writes the panic line first. Before the lease loss, the abort time was about 20 s later.
+		let abort_at = watchdog_abort_time(&store).unwrap();
+		assert!(abort_at >= before_loss + NODE_LEASE_WATCHDOG_GRACE);
+		let late = abort_at.saturating_duration_since(after_panic + NODE_LEASE_WATCHDOG_GRACE);
+		assert_eq!(late, Duration::ZERO, "the abort time is {late:?} after the grace time");
+		// The watchdog wakes for the earlier time. It does not wait until the old abort time.
+		let wait = NODE_LEASE_WATCHDOG_GRACE + Duration::from_secs(5);
+		let aborted_at = tokio::time::timeout(wait, aborted)
+			.await
+			.expect("the watchdog must abort soon after the lease loss")
+			.unwrap();
+		assert!(aborted_at >= abort_at);
+		cleanup_store(&store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
