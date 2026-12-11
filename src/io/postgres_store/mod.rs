@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use lightning::io;
@@ -51,6 +51,9 @@ const NODE_LEASE_RENEWAL_TIMEOUT: Duration = Duration::from_secs(10);
 // Renewal stops the node this long before the lease can expire. The margin absorbs a rate difference
 // between the local monotonic clock and the database clock, and the time to stop the process.
 const NODE_LEASE_SAFETY_MARGIN: Duration = Duration::from_secs(5);
+// The watchdog aborts the process this long after the safety deadline, unless a renewal succeeded.
+// The renewal task panics at the deadline, so its panic message normally reaches the log first.
+const NODE_LEASE_WATCHDOG_GRACE: Duration = Duration::from_secs(1);
 const NODE_LEASE_RETRY_DELAY: Duration = Duration::from_secs(1);
 const NODE_LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -135,6 +138,72 @@ fn handle_runtime_task_result<T>(
 	}
 }
 
+// The database sets each expiry after the attempt that wrote it starts, so the lease stays valid
+// until at least that start plus NODE_LEASE_DURATION.
+fn lease_safety_deadline(attempt_start: tokio::time::Instant) -> tokio::time::Instant {
+	attempt_start + NODE_LEASE_DURATION - NODE_LEASE_SAFETY_MARGIN
+}
+
+fn lease_watchdog_abort_time(safety_deadline: tokio::time::Instant) -> std::time::Instant {
+	safety_deadline.into_std() + NODE_LEASE_WATCHDOG_GRACE
+}
+
+// Aborts the process at a given time, unless the renewal task postpones it or the store stops it.
+// It uses its own thread, so a blocked renewal task or a starved store runtime cannot delay it. It
+// writes no log, because a log write can block.
+struct LeaseWatchdog {
+	// `None` after the store stops the watchdog.
+	abort_at: Mutex<Option<std::time::Instant>>,
+	stopped: Condvar,
+}
+
+impl LeaseWatchdog {
+	fn new(abort_at: std::time::Instant) -> Self {
+		Self { abort_at: Mutex::new(Some(abort_at)), stopped: Condvar::new() }
+	}
+
+	fn start(
+		abort_at: std::time::Instant, abort: Box<dyn FnOnce() + Send>,
+	) -> io::Result<(Arc<Self>, std::thread::JoinHandle<()>)> {
+		let watchdog = Arc::new(Self::new(abort_at));
+		let thread_watchdog = Arc::clone(&watchdog);
+		let thread = std::thread::Builder::new()
+			.name("ldk-node-postgres-lease-watchdog".to_string())
+			.spawn(move || {
+				if thread_watchdog.wait_until_due() {
+					abort();
+				}
+			})?;
+		Ok((watchdog, thread))
+	}
+
+	// Returns true at the abort time, or false when the store stops the watchdog first.
+	fn wait_until_due(&self) -> bool {
+		let mut abort_at = self.abort_at.lock().unwrap_or_else(PoisonError::into_inner);
+		while let Some(due) = *abort_at {
+			let now = std::time::Instant::now();
+			if now >= due {
+				return true;
+			}
+			// A postponed abort time takes effect when this wait ends.
+			let wait = self.stopped.wait_timeout(abort_at, due - now);
+			abort_at = wait.unwrap_or_else(PoisonError::into_inner).0;
+		}
+		false
+	}
+
+	fn postpone(&self, abort_at: std::time::Instant) {
+		if let Some(due) = self.abort_at.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+			*due = abort_at;
+		}
+	}
+
+	fn stop(&self) {
+		*self.abort_at.lock().unwrap_or_else(PoisonError::into_inner) = None;
+		self.stopped.notify_one();
+	}
+}
+
 /// A [`KVStore`] implementation that writes to and reads from a [PostgreSQL] database.
 ///
 /// Maintains an internal runtime for the underlying tokio-postgres connection drivers.
@@ -145,16 +214,19 @@ fn handle_runtime_task_result<T>(
 /// lost. It also panics when no renewal succeeds within 25 seconds of the start of the last
 /// successful renewal, which is 5 seconds before the lease can expire. Thus a database stall stops
 /// the process after about 20 to 25 seconds, depending on when the stall starts. Applications must
-/// set `panic = "abort"` in their own Cargo profiles so these panics terminate the process.
+/// set `panic = "abort"` in their own Cargo profiles so these panics terminate the process. If the
+/// process still runs 1 second after that deadline, for example because a log write blocks the
+/// renewal task or the store runtime starves, a watchdog thread aborts it without a log line.
 /// Recovery requires restarting the process and constructing a fresh node from persisted state.
 ///
 /// The 5 second margin covers a bounded rate difference between the local and database clocks, and
-/// the time to stop the process. It does not cover a forward step of the database clock, a host
-/// pause that `CLOCK_MONOTONIC` does not count, a starved store runtime, or a log write that
-/// blocks. In those cases the process can outlive its database lease by a few seconds. The lease
-/// check in each KV mutation statement still prevents a second writer. If the setup transaction
-/// commits 25 seconds or more after its lease acquisition starts, the first renewal panics. After
-/// 24 seconds, the first renewal panics unless its first attempt succeeds.
+/// the time to stop the process, which includes the 1 second of the watchdog. It does not cover a
+/// forward step of the database clock, or a host pause that `CLOCK_MONOTONIC` does not count. In
+/// those cases the process can outlive its database lease by a few seconds. The lease check in each
+/// KV mutation statement still prevents a second writer. If the setup transaction commits 25
+/// seconds or more after its lease acquisition starts, the first renewal panics, or the watchdog
+/// aborts the process. After 24 seconds, the first renewal panics unless its first attempt
+/// succeeds.
 ///
 /// [PostgreSQL]: https://www.postgresql.org
 pub struct PostgresStore {
@@ -177,6 +249,9 @@ struct PostgresStoreResources {
 	lease_renewal_task: tokio::task::JoinHandle<()>,
 	lease_shutdown_sender: Option<tokio::sync::oneshot::Sender<()>>,
 	lease_shutdown_complete: Mutex<std::sync::mpsc::Receiver<io::Result<()>>>,
+
+	lease_watchdog: Arc<LeaseWatchdog>,
+	lease_watchdog_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 // tokio::sync::Mutex (used for the DB client) contains UnsafeCell which opts out of
@@ -223,6 +298,23 @@ impl PostgresStore {
 		connection_string: String, db_name: Option<String>, kv_table_name: Option<String>,
 		certificate_pem: Option<String>, logger: Option<Arc<Logger>>,
 	) -> io::Result<Self> {
+		Self::new_with_watchdog_abort(
+			connection_string,
+			db_name,
+			kv_table_name,
+			certificate_pem,
+			logger,
+			Box::new(|| std::process::abort()),
+		)
+		.await
+	}
+
+	// Tests replace the process abort of the lease watchdog.
+	async fn new_with_watchdog_abort(
+		connection_string: String, db_name: Option<String>, kv_table_name: Option<String>,
+		certificate_pem: Option<String>, logger: Option<Arc<Logger>>,
+		watchdog_abort: Box<dyn FnOnce() + Send>,
+	) -> io::Result<Self> {
 		let internal_runtime = Arc::new(StoreRuntime::new(
 			"ldk-node-postgres-runtime",
 			INTERNAL_RUNTIME_WORKERS,
@@ -236,6 +328,10 @@ impl PostgresStore {
 			io::Error::new(io::ErrorKind::Other, format!("PostgreSQL runtime task failed: {}", e))
 		})??;
 		let inner = Arc::new(inner);
+		let lease_deadline = lease_safety_deadline(lease_attempt_start);
+		let (lease_watchdog, lease_watchdog_thread) =
+			LeaseWatchdog::start(lease_watchdog_abort_time(lease_deadline), watchdog_abort)?;
+		let renewal_watchdog = Arc::clone(&lease_watchdog);
 
 		let inner_ref = Arc::clone(&inner);
 		let (lease_shutdown_sender, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -251,12 +347,7 @@ impl PostgresStore {
 				WHERE id = 1 AND owner_id = $1 AND expires_at > clock_timestamp()"
 			);
 			let renewal_loop = async {
-				// The database sets each expiry after the attempt that wrote it starts, so the lease
-				// stays valid until at least that start plus NODE_LEASE_DURATION.
-				let safe_until = |start: tokio::time::Instant| {
-					start + NODE_LEASE_DURATION - NODE_LEASE_SAFETY_MARGIN
-				};
-				let mut deadline = safe_until(lease_attempt_start);
+				let mut deadline = lease_deadline;
 				let mut failed_attempts = 0;
 				loop {
 					// The first tick is immediate; later attempts follow the renewal interval. A failed
@@ -292,6 +383,9 @@ impl PostgresStore {
 					let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
 					let error = match result {
 						Ok(Ok(1)) => {
+							deadline = lease_safety_deadline(attempt_start);
+							// Before the log write below, which can block.
+							renewal_watchdog.postpone(lease_watchdog_abort_time(deadline));
 							// An attempt that used half of its timeout is a near miss.
 							if failed_attempts > 0 || elapsed > NODE_LEASE_RENEWAL_TIMEOUT / 2 {
 								if let Some(logger) = inner_ref.logger.as_ref() {
@@ -303,7 +397,6 @@ impl PostgresStore {
 									);
 								}
 							}
-							deadline = safe_until(attempt_start);
 							failed_attempts = 0;
 							continue;
 						},
@@ -347,6 +440,8 @@ impl PostgresStore {
 				lease_renewal_task,
 				lease_shutdown_sender: Some(lease_shutdown_sender),
 				lease_shutdown_complete: Mutex::new(lease_shutdown_complete),
+				lease_watchdog,
+				lease_watchdog_thread: Some(lease_watchdog_thread),
 			}),
 		})
 	}
@@ -401,6 +496,11 @@ impl PostgresStore {
 
 impl Drop for PostgresStoreResources {
 	fn drop(&mut self) {
+		// No KV mutation can start after the last resources reference is gone.
+		self.lease_watchdog.stop();
+		if let Some(thread) = self.lease_watchdog_thread.take() {
+			let _ = thread.join();
+		}
 		if let Some(sender) = self.lease_shutdown_sender.take() {
 			let _ = sender.send(());
 		}
@@ -1212,10 +1312,22 @@ mod tests {
 			.unwrap_or_else(|_| "postgres://postgres:postgres@localhost/ldk_node_tests".to_string())
 	}
 
+	// The watchdog of an in-process test store must not abort the test process.
+	fn test_watchdog_abort() -> Box<dyn FnOnce() + Send> {
+		Box::new(|| panic!("the lease watchdog would abort the process"))
+	}
+
 	async fn create_test_store(table_name: &str) -> PostgresStore {
-		PostgresStore::new(test_connection_string(), None, Some(table_name.to_string()), None)
-			.await
-			.unwrap()
+		PostgresStore::new_with_watchdog_abort(
+			test_connection_string(),
+			None,
+			Some(table_name.to_string()),
+			None,
+			None,
+			test_watchdog_abort(),
+		)
+		.await
+		.unwrap()
 	}
 
 	async fn cleanup_store(store: &PostgresStore) {
@@ -1389,16 +1501,21 @@ mod tests {
 	) -> (PostgresStore, tokio::sync::mpsc::UnboundedReceiver<String>) {
 		let (sender, warnings) = tokio::sync::mpsc::unbounded_channel();
 		let logger = Arc::new(Logger::new_custom_writer(Arc::new(WarningWriter(sender))));
-		let store = PostgresStore::new_with_logger(
+		let store = PostgresStore::new_with_watchdog_abort(
 			test_connection_string(),
 			None,
 			Some(table_name.to_string()),
 			None,
 			Some(logger),
+			test_watchdog_abort(),
 		)
 		.await
 		.unwrap();
 		(store, warnings)
+	}
+
+	fn watchdog_abort_time(store: &PostgresStore) -> Option<std::time::Instant> {
+		*store.resources.lease_watchdog.abort_at.lock().unwrap()
 	}
 
 	fn panic_message(error: tokio::task::JoinError) -> String {
@@ -1468,11 +1585,14 @@ mod tests {
 		let warning = next_warning(&mut store, &mut warnings).await;
 		assert!(warning.contains("timed out"), "{warning}");
 		assert!(warning.contains("The node stops in"), "{warning}");
+		let abort_time = watchdog_abort_time(&store).unwrap();
 		blocker.rollback().await.unwrap();
 
 		// A later attempt within the same lease window succeeds, and the node continues.
 		let warning = next_warning(&mut store, &mut warnings).await;
 		assert!(warning.contains("renewed after 1 failed attempt"), "{warning}");
+		// The renewal postponed the watchdog before its warning.
+		assert!(watchdog_abort_time(&store).unwrap() > abort_time);
 		let sql = format!("SELECT expires_at FROM {lease_table} WHERE id = 1");
 		let renewed_expiry =
 			client.query_one(&sql, &[]).await.unwrap().get::<_, std::time::SystemTime>(0);
@@ -1509,17 +1629,22 @@ mod tests {
 		cleanup_store(&store).await;
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
-	async fn test_background_renewal_retries_failed_attempts_until_deadline() {
-		let table_name = "test_pg_background_lease_error";
-		let lease_table = sql_node_lease_table_identifier(table_name).unwrap();
+	// A connection to the test database that no store uses.
+	async fn test_database_client() -> ClientConnection {
 		let mut config: Config = test_connection_string().parse().unwrap();
 		if config.get_dbname().is_none() {
 			config.dbname(DEFAULT_DB_NAME);
 		}
 		let tls = PgTlsConnector::Plain;
 		PostgresStoreInner::create_database_if_not_exists(&config, &tls, None).await.unwrap();
-		let client = make_config_connection(&config, &tls).await.unwrap();
+		make_config_connection(&config, &tls).await.unwrap()
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn test_background_renewal_retries_failed_attempts_until_deadline() {
+		let table_name = "test_pg_background_lease_error";
+		let lease_table = sql_node_lease_table_identifier(table_name).unwrap();
+		let client = test_database_client().await;
 		// Remove the lease, trigger and function of an interrupted run, so that acquisition succeeds.
 		let sql = format!(
 			"DROP TABLE IF EXISTS {lease_table}; DROP FUNCTION IF EXISTS test_pg_lease_error() CASCADE"
@@ -1550,6 +1675,145 @@ mod tests {
 		store.inner.release_node_lease().await.unwrap();
 		cleanup_store(&store).await;
 		client.batch_execute("DROP FUNCTION test_pg_lease_error() CASCADE").await.unwrap();
+	}
+
+	#[cfg(target_os = "linux")]
+	const LEASE_WATCHDOG_CHILD: &str = "LDK_NODE_TEST_LEASE_WATCHDOG_CHILD";
+	#[cfg(target_os = "linux")]
+	const LEASE_WATCHDOG_TABLE: &str = "test_pg_lease_watchdog";
+
+	// A log write that never returns, for example to a full standard output pipe.
+	#[cfg(target_os = "linux")]
+	struct BlockedWarningWriter;
+
+	#[cfg(target_os = "linux")]
+	impl crate::logger::LogWriter for BlockedWarningWriter {
+		fn log(&self, record: crate::logger::LogRecord) {
+			if record.level == crate::logger::LogLevel::Warn {
+				loop {
+					std::thread::park();
+				}
+			}
+		}
+	}
+
+	// The child process of `test_lease_watchdog_aborts_blocked_renewal`. Without its environment
+	// variable it does nothing.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn lease_watchdog_child() {
+		if std::env::var_os(LEASE_WATCHDOG_CHILD).is_none() {
+			return;
+		}
+		// The expected abort must not write a core dump.
+		assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
+		println!("lease-watchdog-child: created");
+		let logger = Arc::new(Logger::new_custom_writer(Arc::new(BlockedWarningWriter)));
+		// The constructor that the node builder uses.
+		let store = PostgresStore::new_with_logger(
+			test_connection_string(),
+			None,
+			Some(LEASE_WATCHDOG_TABLE.to_string()),
+			None,
+			Some(logger),
+		)
+		.await
+		.unwrap();
+		// Exhaust the pool. The next renewal attempt times out, and its warning blocks the renewal
+		// task. No renewal that starts after this point can succeed.
+		let _first = store.inner.pool.connections[0].lock().await;
+		let _second = store.inner.pool.connections[1].lock().await;
+		println!("lease-watchdog-child: blocked");
+		// Only an abort ends this process before the parent kills it.
+		std::future::pending::<()>().await;
+	}
+
+	// A blocked renewal task must not keep the process running after its lease. The abort ends the
+	// whole process, so the scenario runs in a child process.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn test_lease_watchdog_aborts_blocked_renewal() {
+		use std::io::BufRead;
+		use std::os::unix::process::ExitStatusExt;
+
+		let client = test_database_client().await;
+		let drop_tables = format!(
+			"DROP TABLE IF EXISTS {}, {}",
+			sql_table_identifier(LEASE_WATCHDOG_TABLE).unwrap(),
+			sql_node_lease_table_identifier(LEASE_WATCHDOG_TABLE).unwrap()
+		);
+		client.batch_execute(&drop_tables).await.unwrap();
+		let test_path = module_path!().split_once("::").unwrap().1;
+		let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+			.args([&format!("{test_path}::lease_watchdog_child"), "--exact", "--nocapture"])
+			.env(LEASE_WATCHDOG_CHILD, "1")
+			.stdout(std::process::Stdio::piped())
+			.spawn()
+			.unwrap();
+		// Sends each output line of the child with its arrival time, and `None` when the child ends.
+		let (sender, lines) = std::sync::mpsc::channel();
+		let output = child.stdout.take().unwrap();
+		std::thread::spawn(move || {
+			for line in std::io::BufReader::new(output).lines() {
+				let _ = sender.send(Some((line.unwrap(), std::time::Instant::now())));
+			}
+			let _ = sender.send(None);
+		});
+		// The last successful renewal starts between the two marks of the child, and the safety
+		// deadline is 25 s after it. The abort can come 1 s after the deadline, so that a panic of
+		// the renewal task logs first, and the tolerance is 3 s late, as in `deadline_panic`.
+		let safe = Duration::from_secs(25);
+		let late = safe + Duration::from_secs(4);
+		let (start, mut created, mut blocked) = (std::time::Instant::now(), None, None);
+		let ended = loop {
+			let limit = blocked.unwrap_or(start) + late;
+			match lines.recv_timeout(limit.saturating_duration_since(std::time::Instant::now())) {
+				Ok(Some((line, at))) => match line.as_str() {
+					"lease-watchdog-child: created" => created = Some(at),
+					"lease-watchdog-child: blocked" => blocked = Some(at),
+					_ => {},
+				},
+				Ok(None) => break Some(std::time::Instant::now()),
+				Err(_) => break None,
+			}
+		};
+		if ended.is_none() {
+			child.kill().unwrap();
+		}
+		let status = child.wait().unwrap();
+		client.batch_execute(&drop_tables).await.unwrap();
+		let ended = ended.unwrap_or_else(|| {
+			let blocked = blocked.is_some();
+			panic!("the process did not abort (its renewal task blocked: {blocked})")
+		});
+		assert_eq!(status.signal(), Some(libc::SIGABRT), "the child ended with {status}");
+		let early = ended.duration_since(created.unwrap());
+		assert!(early >= safe, "aborted {early:?} after the store was created");
+		let after_block = ended.duration_since(blocked.unwrap());
+		assert!(after_block < late, "aborted {after_block:?} after the renewal task blocked");
+	}
+
+	#[test]
+	fn test_lease_watchdog_waits_for_the_postponed_time() {
+		let start = std::time::Instant::now();
+		let watchdog = LeaseWatchdog::new(start);
+		// The wait is the behavior under test. It ends at the postponed time, not at the first one.
+		let postponed = start + Duration::from_millis(200);
+		watchdog.postpone(postponed);
+		assert!(watchdog.wait_until_due());
+		assert!(std::time::Instant::now() >= postponed);
+	}
+
+	#[test]
+	fn test_lease_watchdog_stop_ends_its_thread_without_abort() {
+		let abort_at = std::time::Instant::now() + Duration::from_secs(60);
+		let (watchdog, thread) = LeaseWatchdog::start(abort_at, test_watchdog_abort()).unwrap();
+		watchdog.stop();
+		// Without the stop, the thread panics in the abort after 60 s.
+		thread.join().expect("a stopped watchdog must not abort");
+		assert!(std::time::Instant::now() < abort_at);
+		watchdog.postpone(abort_at);
+		assert!(!watchdog.wait_until_due());
 	}
 
 	#[tokio::test(flavor = "multi_thread")]

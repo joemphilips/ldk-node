@@ -748,8 +748,9 @@ impl NodeBuilder {
 	/// Detected lease loss panics. Background renewal retries failed or timed-out attempts and panics
 	/// when no renewal succeeds before a safety margin ahead of lease expiry. Thus a database stall
 	/// of about 20 to 25 seconds, depending on when it starts, panics. Applications must set
-	/// `panic = "abort"` in their own Cargo profiles so these panics terminate the process. Recovery
-	/// requires restarting the process and constructing a fresh node from persisted state.
+	/// `panic = "abort"` in their own Cargo profiles so these panics terminate the process. If the
+	/// process still runs shortly after that point, a watchdog thread aborts it. Recovery requires
+	/// restarting the process and constructing a fresh node from persisted state.
 	///
 	/// If `certificate_pem` is `Some`, TLS will be used for database connections and the
 	/// provided PEM-encoded CA certificate will be added to the system's default root
@@ -1353,8 +1354,9 @@ impl Builder {
 	/// Detected lease loss panics. Background renewal retries failed or timed-out attempts and panics
 	/// when no renewal succeeds before a safety margin ahead of lease expiry. Thus a database stall
 	/// of about 20 to 25 seconds, depending on when it starts, panics. Applications must set
-	/// `panic = "abort"` in their own Cargo profiles so these panics terminate the process. Recovery
-	/// requires restarting the process and constructing a fresh node from persisted state.
+	/// `panic = "abort"` in their own Cargo profiles so these panics terminate the process. If the
+	/// process still runs shortly after that point, a watchdog thread aborts it. Recovery requires
+	/// restarting the process and constructing a fresh node from persisted state.
 	///
 	/// If `certificate_pem` is `Some`, TLS will be used for database connections and the
 	/// provided PEM-encoded CA certificate will be added to the system's default root
