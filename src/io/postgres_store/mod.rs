@@ -7,6 +7,7 @@
 
 //! Objects related to [`PostgresStore`] live here.
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -20,6 +21,7 @@ use lightning_types::string::PrintableString;
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
 use tokio_postgres::config::SslMode;
+use tokio_postgres::error::DbError;
 use tokio_postgres::{Config, Error as PgError};
 
 use self::pool::{make_config_connection, ClientConnection, PgTlsConnector, SmallPool};
@@ -103,6 +105,29 @@ fn sql_node_lease_table_identifier(table_name: &str) -> io::Result<String> {
 	sql_table_identifier(&format!("{table_name}{NODE_LEASE_TABLE_SUFFIX}"))
 }
 
+// The text of a tokio-postgres error and of each of its sources, for logs and errors. The text of
+// the error itself is only its kind, for example "db error". A server error shows only its severity,
+// its SQLSTATE code and its message, because its detail, hint and context can contain row values.
+// No part of the chain contains query parameters or the connection string.
+struct PgErrorChain<'a>(&'a PgError);
+
+impl fmt::Display for PgErrorChain<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "{}", self.0)?;
+		let mut source = std::error::Error::source(self.0);
+		while let Some(error) = source {
+			match error.downcast_ref::<DbError>() {
+				Some(db) => {
+					write!(f, ": {} {}: {}", db.severity(), db.code().code(), db.message())?
+				},
+				None => write!(f, ": {error}")?,
+			}
+			source = error.source();
+		}
+		Ok(())
+	}
+}
+
 /// Runs a standalone tokio-postgres query and, if the pooled connection dropped mid-flight,
 /// reconnects and retries once. `$store` is the [`PostgresStoreInner`], `$locked` the held client
 /// slot guard, `$err_map` an `FnOnce(PgError) -> io::Error`, and `$query` an expression that yields a fresh
@@ -115,7 +140,11 @@ macro_rules! query_with_retry {
 			Ok(v) => Ok(v),
 			Err(e) if $locked.is_closed() || e.is_closed() => {
 				if let Some(logger) = $store.logger.as_ref() {
-					log_debug!(logger, "Reconnecting to PostgreSQL after error: {e}");
+					log_debug!(
+						logger,
+						"Reconnecting to PostgreSQL after error: {}",
+						PgErrorChain(&e)
+					);
 				}
 				*$locked = make_config_connection(&$store.config, &$store.tls).await?;
 				$query.await.map_err($err_map)
@@ -363,7 +392,7 @@ impl PostgresStore {
 						let err_map = |e| {
 							io::Error::new(
 								io::ErrorKind::Other,
-								format!("Failed to renew node lease: {e}"),
+								format!("Failed to renew node lease: {}", PgErrorChain(&e)),
 							)
 						};
 						query_with_retry!(
@@ -723,7 +752,10 @@ impl PostgresStoreInner {
 		let transaction = client.transaction().await.map_err(|e| {
 			io::Error::new(
 				io::ErrorKind::Other,
-				format!("Failed to start PostgreSQL schema setup transaction: {e}"),
+				format!(
+					"Failed to start PostgreSQL schema setup transaction: {}",
+					PgErrorChain(&e)
+				),
 			)
 		})?;
 
@@ -742,7 +774,7 @@ impl PostgresStoreInner {
 			)"
 		);
 		transaction.execute(sql.as_str(), &[]).await.map_err(|e| {
-			let msg = format!("Failed to create table {kv_table_name}: {e}");
+			let msg = format!("Failed to create table {kv_table_name}: {}", PgErrorChain(&e));
 			io::Error::new(io::ErrorKind::Other, msg)
 		})?;
 
@@ -751,7 +783,10 @@ impl PostgresStoreInner {
 			.query_one("SELECT obj_description(to_regclass($1), 'pg_class')", &[&kv_table_name_sql])
 			.await
 			.map_err(|e| {
-				let msg = format!("Failed to read schema version for {kv_table_name}: {e}");
+				let msg = format!(
+					"Failed to read schema version for {kv_table_name}: {}",
+					PgErrorChain(&e)
+				);
 				io::Error::new(io::ErrorKind::Other, msg)
 			})?;
 		let version_res: u16 = match row.get::<_, Option<&str>>(0) {
@@ -779,7 +814,7 @@ impl PostgresStoreInner {
 			// New table, set our SCHEMA_VERSION.
 			let sql = format!("COMMENT ON TABLE {kv_table_name_sql} IS '{SCHEMA_VERSION}'");
 			transaction.execute(sql.as_str(), &[]).await.map_err(|e| {
-				let msg = format!("Failed to set schema version: {e}");
+				let msg = format!("Failed to set schema version: {}", PgErrorChain(&e));
 				io::Error::new(io::ErrorKind::Other, msg)
 			})?;
 		} else if version_res < SCHEMA_VERSION {
@@ -803,7 +838,8 @@ impl PostgresStoreInner {
 			"CREATE INDEX IF NOT EXISTS {index_name_sql} ON {kv_table_name_sql} (primary_namespace, secondary_namespace, sort_order DESC, key ASC)"
 		);
 		transaction.execute(sql.as_str(), &[]).await.map_err(|e| {
-			let msg = format!("Failed to create index on table {kv_table_name}: {e}");
+			let msg =
+				format!("Failed to create index on table {kv_table_name}: {}", PgErrorChain(&e));
 			io::Error::new(io::ErrorKind::Other, msg)
 		})?;
 
@@ -816,7 +852,10 @@ impl PostgresStoreInner {
 			)"
 		);
 		transaction.execute(&sql, &[]).await.map_err(|e| {
-			io::Error::new(io::ErrorKind::Other, format!("Failed to create node lease table: {e}"))
+			io::Error::new(
+				io::ErrorKind::Other,
+				format!("Failed to create node lease table: {}", PgErrorChain(&e)),
+			)
 		})?;
 
 		// Acquire the lease after schema setup.
@@ -835,7 +874,10 @@ impl PostgresStoreInner {
 			.execute(&acquire_sql, &[&lease_owner_id.as_slice(), &lease_duration_secs])
 			.await
 			.map_err(|e| {
-				io::Error::new(io::ErrorKind::Other, format!("Failed to acquire node lease: {e}"))
+				io::Error::new(
+					io::ErrorKind::Other,
+					format!("Failed to acquire node lease: {}", PgErrorChain(&e)),
+				)
 			})?;
 		if acquired != 1 {
 			return Err(io::Error::new(
@@ -847,7 +889,10 @@ impl PostgresStoreInner {
 		transaction.commit().await.map_err(|e| {
 			io::Error::new(
 				io::ErrorKind::Other,
-				format!("Failed to commit PostgreSQL schema setup transaction: {e}"),
+				format!(
+					"Failed to commit PostgreSQL schema setup transaction: {}",
+					PgErrorChain(&e)
+				),
 			)
 		})?;
 
@@ -908,7 +953,7 @@ impl PostgresStoreInner {
 			.query_opt("SELECT 1 FROM pg_database WHERE datname = $1", &[&db_name])
 			.await
 			.map_err(|e| {
-				let msg = format!("Failed to check for database {db_name}: {e}");
+				let msg = format!("Failed to check for database {db_name}: {}", PgErrorChain(&e));
 				io::Error::new(io::ErrorKind::Other, msg)
 			})?;
 
@@ -933,7 +978,7 @@ impl PostgresStoreInner {
 					if !duplicate {
 						return Err(io::Error::new(
 							io::ErrorKind::Other,
-							format!("Failed to create database {db_name}: {e}"),
+							format!("Failed to create database {db_name}: {}", PgErrorChain(&e)),
 						));
 					}
 				},
@@ -951,8 +996,12 @@ impl PostgresStoreInner {
 		let lease_table = &self.node_lease_table_name_sql;
 		let sql = format!("DELETE FROM {lease_table} WHERE id = 1 AND owner_id = $1");
 		let mut locked = self.locked_client().await?;
-		let err_map =
-			|e| io::Error::new(io::ErrorKind::Other, format!("Failed to release node lease: {e}"));
+		let err_map = |e| {
+			io::Error::new(
+				io::ErrorKind::Other,
+				format!("Failed to release node lease: {}", PgErrorChain(&e)),
+			)
+		};
 		query_with_retry!(
 			self,
 			locked,
@@ -983,7 +1032,7 @@ impl PostgresStoreInner {
 				PrintableString(primary_namespace),
 				PrintableString(secondary_namespace),
 				PrintableString(key),
-				e
+				PgErrorChain(&e)
 			);
 			io::Error::new(io::ErrorKind::Other, msg)
 		};
@@ -1043,7 +1092,7 @@ impl PostgresStoreInner {
 					PrintableString(primary_namespace),
 					PrintableString(secondary_namespace),
 					PrintableString(key),
-					e
+					PgErrorChain(&e)
 				);
 				io::Error::new(io::ErrorKind::Other, msg)
 			};
@@ -1100,7 +1149,7 @@ impl PostgresStoreInner {
 					PrintableString(primary_namespace),
 					PrintableString(secondary_namespace),
 					PrintableString(key),
-					e
+					PgErrorChain(&e)
 				);
 				io::Error::new(io::ErrorKind::Other, msg)
 			};
@@ -1140,7 +1189,7 @@ impl PostgresStoreInner {
 		);
 
 		let err_map = |e: PgError| {
-			let msg = format!("Failed to retrieve queried rows: {e}");
+			let msg = format!("Failed to retrieve queried rows: {}", PgErrorChain(&e));
 			io::Error::new(io::ErrorKind::Other, msg)
 		};
 
@@ -1163,7 +1212,7 @@ impl PostgresStoreInner {
 		);
 
 		let err_map = |e: PgError| {
-			let msg = format!("Failed to retrieve queried rows: {e}");
+			let msg = format!("Failed to retrieve queried rows: {}", PgErrorChain(&e));
 			io::Error::new(io::ErrorKind::Other, msg)
 		};
 
@@ -1211,7 +1260,7 @@ impl PostgresStoreInner {
 		};
 
 		let err_map = |e: PgError| {
-			let msg = format!("Failed to retrieve queried rows: {e}");
+			let msg = format!("Failed to retrieve queried rows: {}", PgErrorChain(&e));
 			io::Error::new(io::ErrorKind::Other, msg)
 		};
 
@@ -1655,26 +1704,80 @@ mod tests {
 		// Each renewal UPDATE fails at once. KV mutations do not update the lease row.
 		let sql = format!(
 			"CREATE OR REPLACE FUNCTION test_pg_lease_error() RETURNS trigger LANGUAGE plpgsql
-			AS $$ BEGIN RAISE EXCEPTION 'injected renewal error'; END $$;
+			AS $$ BEGIN RAISE EXCEPTION 'injected renewal error' USING DETAIL = 'm3b-secret-detail'; END $$;
 			CREATE TRIGGER fail_renewal BEFORE UPDATE ON {lease_table}
 			FOR EACH ROW EXECUTE FUNCTION test_pg_lease_error()"
 		);
 		client.batch_execute(&sql).await.unwrap();
 		let blocked = std::time::Instant::now();
 		let task = &mut Arc::get_mut(&mut store.resources).unwrap().lease_renewal_task;
-		// The error text of tokio-postgres omits the server message.
+		// The server error shows its severity, code and message, but not its detail or context.
+		let chain = "Failed to renew node lease: db error: ERROR P0001: injected renewal error";
 		let message = deadline_panic(task, created, blocked).await;
-		assert!(message.contains("Failed to renew node lease: db error"), "{message}");
+		assert!(message.contains(chain), "{message}");
+		assert!(!message.contains("m3b-secret") && !message.contains("PL/pgSQL"), "{message}");
 		// Each failed attempt warns and is retried after 1 s, until the deadline.
 		let mut failed_attempts = 0;
 		while let Ok(warning) = warnings.try_recv() {
-			assert!(warning.contains("Failed to renew node lease: db error"), "{warning}");
+			assert!(warning.contains(chain), "{warning}");
+			assert!(!warning.contains("m3b-secret") && !warning.contains("PL/pgSQL"), "{warning}");
 			failed_attempts += 1;
 		}
 		assert!(failed_attempts >= 10, "only {failed_attempts} failed attempts were retried");
 		store.inner.release_node_lease().await.unwrap();
 		cleanup_store(&store).await;
 		client.batch_execute("DROP FUNCTION test_pg_lease_error() CASCADE").await.unwrap();
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn test_write_error_has_the_source_chain_without_values() {
+		let store = create_test_store("test_pg_error_chain_write").await;
+		let kv_table = &store.inner.kv_table_name_sql;
+		let client = make_config_connection(&store.inner.config, &store.inner.tls).await.unwrap();
+		// A failed run leaves its table, with the constraint.
+		let sql = format!(
+			"ALTER TABLE {kv_table} DROP CONSTRAINT IF EXISTS short_value,
+			ADD CONSTRAINT short_value CHECK (octet_length(value) < 5)"
+		);
+		client.execute(&sql, &[]).await.unwrap();
+		let secret = b"m3b-secret-value";
+		let err = KVStore::write(&store, "test_ns", "", "key", secret.to_vec()).await.unwrap_err();
+		// The text of an I/O error escapes the quotes of its message.
+		let message = err.get_ref().unwrap().to_string();
+		let chain = "Failed to write to key test_ns//key: db error: ERROR 23514: new row for relation \"test_pg_error_chain_write\" violates check constraint \"short_value\"";
+		assert!(message.contains(chain), "{message}");
+		// The detail of this server error has the row, with the value in hexadecimal.
+		let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+		assert!(!message.contains(&hex), "{message}");
+		assert!(!message.contains("Failing row"), "{message}");
+		drop(client);
+		cleanup_store(&store).await;
+	}
+
+	// The test does not use the test database, because its server can accept any password.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn test_connection_error_has_the_source_chain_without_password() {
+		let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+		let refused = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap_err();
+		let secret = "m3b-secret-password";
+		let connection_string =
+			format!("host=127.0.0.1 port={port} user=m3b password={secret} dbname=m3b");
+		let err = PostgresStore::new_with_watchdog_abort(
+			connection_string,
+			None,
+			Some("test_pg_error_chain_connection".to_string()),
+			None,
+			None,
+			test_watchdog_abort(),
+		)
+		.await
+		.err()
+		.expect("a store must not open without a database server");
+		let message = err.to_string();
+		let chain =
+			format!("Failed to connect to PostgreSQL: error connecting to server: {refused}");
+		assert!(message.contains(&chain), "{message}");
+		assert!(!message.contains(secret), "{message}");
 	}
 
 	#[cfg(target_os = "linux")]

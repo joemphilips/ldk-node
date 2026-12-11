@@ -11,6 +11,7 @@ use lightning::io;
 use postgres_native_tls::MakeTlsConnector;
 use tokio_postgres::{Client, Config, NoTls};
 
+use super::PgErrorChain;
 use crate::logger::{log_debug, LdkLogger, Logger};
 
 #[derive(Clone)]
@@ -121,7 +122,7 @@ pub(super) async fn make_config_connection(
 		.expect("database name must be set on config before calling create_database_if_not_exists");
 
 	let err_map = |e| {
-		let msg = format!("Failed to connect to PostgreSQL: {e}");
+		let msg = format!("Failed to connect to PostgreSQL: {}", PgErrorChain(&e));
 		io::Error::new(io::ErrorKind::Other, msg)
 	};
 
@@ -130,7 +131,7 @@ pub(super) async fn make_config_connection(
 			let (client, connection) = config.connect(NoTls).await.map_err(err_map)?;
 			let connection_task = tokio::spawn(async move {
 				if let Err(e) = connection.await {
-					log::error!("PostgreSQL connection error: {e}");
+					log::error!("PostgreSQL connection error: {}", PgErrorChain(&e));
 				}
 			});
 			Ok(ClientConnection::new(client, connection_task))
@@ -140,7 +141,7 @@ pub(super) async fn make_config_connection(
 				config.connect(tls_connector.clone()).await.map_err(err_map)?;
 			let connection_task = tokio::spawn(async move {
 				if let Err(e) = connection.await {
-					log::error!("PostgreSQL connection error: {e}");
+					log::error!("PostgreSQL connection error: {}", PgErrorChain(&e));
 				}
 			});
 			Ok(ClientConnection::new(client, connection_task))
