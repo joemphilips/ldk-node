@@ -1907,6 +1907,15 @@ impl Wallet {
 		PendingPaymentDetails::new(payment, conflicting_txids, Vec::new())
 	}
 
+	pub(crate) async fn list_pending_onchain_payments(&self) -> Vec<PaymentDetails> {
+		self.pending_payment_store
+			.list_filter(|_| true)
+			.await
+			.into_iter()
+			.map(|p| p.details)
+			.collect()
+	}
+
 	/// Removes the payment with the given id from the payment store, along with any pending-store
 	/// entry indexing its txids. An orphaned entry would keep resolving those txids to the removed
 	/// record — routing later wallet-sync events to a payment that no longer exists — and nothing
@@ -3996,11 +4005,13 @@ mod tests {
 			PaymentStatus::Pending,
 		);
 		wallet.payment_store.insert_or_update(details.clone()).await.unwrap();
-		let entry = PendingPaymentDetails::new(details, vec![conflicting_txid], Vec::new());
+		let entry = PendingPaymentDetails::new(details.clone(), vec![conflicting_txid], Vec::new());
 		wallet.pending_payment_store.insert_or_update(entry).await.unwrap();
+		assert_eq!(wallet.list_pending_onchain_payments().await, vec![details]);
 
 		wallet.remove_payment(&payment_id).await.unwrap();
 
+		assert!(wallet.list_pending_onchain_payments().await.is_empty());
 		assert!(wallet.payment_store.get(&payment_id).await.unwrap().is_none());
 		assert!(wallet.pending_payment_store.get(&payment_id).await.unwrap().is_none());
 		assert_eq!(wallet.find_payment_by_txid(txid).await.unwrap(), None);

@@ -2313,6 +2313,11 @@ impl Node {
 		})
 	}
 
+	/// The details of the on-chain payments that are not final yet, from memory.
+	pub fn list_pending_onchain_payments(&self) -> Vec<PaymentDetails> {
+		self.runtime.block_on(self.wallet.list_pending_onchain_payments())
+	}
+
 	/// Retrieves a list of known peers.
 	pub fn list_peers(&self) -> Vec<PeerDetails> {
 		let mut peers = Vec::new();
