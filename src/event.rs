@@ -859,18 +859,10 @@ where
 							payment_id
 						);
 						self.channel_manager.fail_htlc_backwards(&payment_hash);
-
-						let update = PaymentDetailsUpdate {
-							status: Some(PaymentStatus::Failed),
-							..PaymentDetailsUpdate::new(payment_id)
-						};
-						match self.payment_store.update(update).await {
-							Ok(_) => return Ok(()),
-							Err(e) => {
-								log_error!(self.logger, "Failed to access payment store: {}", e);
-								return Err(ReplayEvent());
-							},
-						};
+						// The stored record belongs to the outbound payment, which can still
+						// succeed. Marking it failed here lets a peer that knows the hash make
+						// an in-flight payment look failed while it can still claim the HTLC.
+						return Ok(());
 					}
 
 					if info.status == PaymentStatus::Succeeded
