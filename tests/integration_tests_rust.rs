@@ -1993,6 +1993,61 @@ async fn build_aborts_on_first_startup_bitcoind_tip_fetch_failure() {
 	}
 }
 
+// The first sync of a start disconnects each block above the tip of bitcoind from the node, and a
+// rewind below a funding confirmation closes the channel. So a node refuses to start on a bitcoind
+// below its best block, and starts once bitcoind is at or above it.
+#[cfg(all(feature = "chain-bitcoind", feature = "storage-sqlite"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn start_refuses_bitcoind_below_the_best_block() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
+	let mut config = random_config();
+	// The SQLite store reopens from its directory, as after a process restart.
+	config.store_type = TestStoreType::Sqlite;
+	// Mine before the start: a manual sync joins the first sync of the run, which uses the tip
+	// that the start probed.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 2).await;
+	let node = setup_node(&chain_source, config.clone());
+	node.sync_wallets().unwrap();
+	let recorded = node.status().current_best_block;
+	assert_eq!(recorded.block_hash, bitcoind.client.best_block_hash().unwrap());
+	node.stop().unwrap();
+	drop(node);
+
+	// A process restart, with bitcoind one block below the recorded best block.
+	invalidate_blocks(&bitcoind.client, 1);
+	let log_writer = Arc::new(CollectingLogWriter::new());
+	setup_builder!(builder, config.node_config);
+	configure_chain_source(&chain_source, &mut builder, &config);
+	builder.set_custom_logger(log_writer.clone());
+	let node = builder.build(config.node_entropy.into()).unwrap();
+	assert_eq!(node.start(), Err(NodeError::TxSyncFailed));
+	assert!(!node.status().is_running);
+	assert!(log_writer.contains(&format!(
+		"the bitcoind chain tip at height {} is below the best block height {} of the node",
+		recorded.height - 1,
+		recorded.height
+	)));
+	assert_eq!(node.status().current_best_block, recorded);
+
+	// At the recorded height again, the node starts.
+	let _: serde_json::Value = bitcoind
+		.client
+		.call("reconsiderblock", &[json!(recorded.block_hash)])
+		.expect("failed to reconsider the recorded best block");
+	node.start().unwrap();
+	node.sync_wallets().unwrap();
+	assert_eq!(node.status().current_best_block, recorded);
+	node.stop().unwrap();
+
+	// Above the recorded height, the node starts and follows bitcoind.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node.start().unwrap();
+	node.sync_wallets().unwrap();
+	assert_eq!(node.status().current_best_block.height, recorded.height + 1);
+	node.stop().unwrap();
+}
+
 #[cfg(all(feature = "chain-esplora", feature = "chain-electrum", feature = "chain-bitcoind"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_rbf_via_mempool() {

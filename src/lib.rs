@@ -331,6 +331,19 @@ impl Node {
 			e
 		})?;
 
+		// Begin the chain sync run before any sync or broadcast, and before a manual sync can start.
+		// A bitcoind chain source refuses a tip below the best block of the node here. It also fails
+		// when a sync of an earlier run does not end in time, and a later start can then succeed.
+		// The background chain sync of this start gets this run here, before its spawn. A stop does
+		// not wait for a background chain sync in its first poll, so that task can run after a later
+		// start. With its own run, it cannot take the first sync of that later run.
+		let sync_run = self.runtime.block_on(self.chain_source.begin_run(
+			&self.wallet,
+			&self.channel_manager,
+			&self.chain_monitor,
+			&self.output_sweeper,
+		))?;
+
 		let manager_owns_any_0fc_channels =
 			self.channel_manager.list_channels().into_iter().any(|channel| {
 				channel
@@ -379,6 +392,7 @@ impl Node {
 		self.runtime.spawn_background_task(async move {
 			chain_source
 				.continuously_sync_wallets(
+					sync_run,
 					stop_sync_receiver,
 					sync_wallet,
 					sync_cman,
@@ -882,6 +896,7 @@ impl Node {
 	/// some of the background tasks below were never spawned and the shutdown signals accordingly
 	/// find no receivers.
 	fn shutdown(&self) {
+		// End the bitcoind chain sync run before the stop signal can cancel a sync of the run.
 		// Prevent blocking Electrum syncs from making any further callbacks before persistence
 		// tasks stop accepting work.
 		self.chain_source.begin_shutdown();
@@ -2051,9 +2066,15 @@ impl Node {
 	///
 	/// [`EsploraSyncConfig::background_sync_config`]: crate::config::EsploraSyncConfig::background_sync_config
 	pub fn sync_wallets(&self) -> Result<(), Error> {
-		if !*self.is_running.read().expect("lock") {
-			return Err(Error::NotRunning);
-		}
+		// Admit the sync in the current run. A stop or a start cannot change the run while the
+		// sync holds the run lock. A bitcoind chain source refuses the sync after that run ends.
+		let run = {
+			let is_running = self.is_running.read().expect("lock");
+			if !*is_running {
+				return Err(Error::NotRunning);
+			}
+			self.chain_source.current_run()
+		};
 
 		let chain_source = Arc::clone(&self.chain_source);
 		let sync_wallet = Arc::clone(&self.wallet);
@@ -2069,14 +2090,7 @@ impl Node {
 				chain_source.sync_onchain_wallet(sync_wallet).await?;
 			} else {
 				chain_source.update_fee_rate_estimates().await?;
-				chain_source
-					.poll_and_update_listeners(
-						sync_wallet,
-						sync_cman,
-						sync_cmon,
-						Arc::clone(&sync_sweeper),
-					)
-					.await?;
+				chain_source.poll_and_update_listeners(run, sync_wallet, sync_cman).await?;
 			}
 			let _ = sync_sweeper.regenerate_and_broadcast_spend_if_necessary().await;
 			Ok(())

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::prelude::BASE64_STANDARD;
@@ -31,7 +31,7 @@ use lightning_block_sync::{
 };
 use serde::Serialize;
 
-use super::{WalletSyncGuard, WalletSyncStatus};
+use super::{SyncRun, WalletSyncGuard, WalletSyncStatus};
 use crate::config::{
 	BitcoindRestClientConfig, Config, DEFAULT_FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS,
 	DEFAULT_TX_BROADCAST_TIMEOUT_SECS,
@@ -52,36 +52,133 @@ const CHAIN_POLLING_TIMEOUT_SECS: u64 = 10;
 type BitcoindSpvClient =
 	SpvClient<ChainPoller<Arc<BitcoindClient>, BitcoindClient>, Arc<ChainListener>>;
 
-async fn acquire_initial_wallet_sync_guard<'a>(
-	wallet_polling_status: &'a Mutex<WalletSyncStatus>,
-	stop_sync_receiver: &mut tokio::sync::watch::Receiver<()>,
-) -> Option<WalletSyncGuard<'a>> {
-	loop {
-		let mut pending_sync = {
-			let mut status_lock = wallet_polling_status.lock().expect("lock");
-			match status_lock.register_or_subscribe_pending_sync() {
-				Some(pending_sync) => pending_sync,
-				None => {
-					return Some(WalletSyncGuard::new(
-						wallet_polling_status,
-						Error::WalletOperationFailed,
-					));
-				},
-			}
-		};
-		tokio::select! {
-			biased;
-			_ = stop_sync_receiver.changed() => return None,
-			_ = pending_sync.recv() => {},
+// The longest time that `start` waits for the end of a chain sync of an earlier run. A stop of the
+// node cannot interrupt `start`, so the wait has a bound.
+pub(super) const EARLIER_RUN_SYNC_TIMEOUT_SECS: u64 = 10;
+
+// A sync guard that can move from `begin_run` to the background chain sync.
+type OwnedSyncGuard = WalletSyncGuard<Arc<Mutex<WalletSyncStatus>>>;
+
+// Makes the caller the owner of the sync guard. A sync of an earlier run can still own the guard,
+// so wait for the end of that sync, but not longer than `timeout`.
+async fn own_sync_guard(
+	status: &Arc<Mutex<WalletSyncStatus>>, timeout: Duration,
+) -> Result<OwnedSyncGuard, tokio::time::error::Elapsed> {
+	tokio::time::timeout(timeout, async {
+		loop {
+			let pending_sync = status.lock().expect("lock").register_or_subscribe_pending_sync();
+			let Some(mut pending_sync) = pending_sync else {
+				return WalletSyncGuard::new(Arc::clone(status), Error::WalletOperationFailed);
+			};
+			// Only the end of the earlier sync is necessary, not its result.
+			let _ = pending_sync.recv().await;
+		}
+	})
+	.await
+}
+
+// The first sync of a run. It owns the sync guard from `begin_run` until it succeeds, so a sync of
+// the run waits for it. If it goes before it succeeds, its sync guard releases.
+struct FirstSync {
+	// Only the background chain sync of this run takes the first sync.
+	run: SyncRun,
+	// The highest best block of the chain listeners at `start`.
+	min_tip_height: u32,
+	sync_guard: OwnedSyncGuard,
+}
+
+struct Runs {
+	// The number of runs that `begin_run` began.
+	begun: u64,
+	// The active run. The run ends when the shutdown of the node begins.
+	active: Option<SyncRun>,
+	// The first sync of the active run, until the background chain sync of the run takes it.
+	first_sync: Option<FirstSync>,
+}
+
+// The highest best block of the chain listeners. A sync to a lower tip disconnects the blocks
+// above that tip from a listener, and a rewind below a funding confirmation can close a channel.
+fn listeners_best_block_height(
+	onchain_wallet: &Wallet, channel_manager: &ChannelManager, chain_monitor: &ChainMonitor,
+	output_sweeper: &Sweeper,
+) -> u32 {
+	let monitor_heights = chain_monitor.list_monitors().into_iter().filter_map(|channel_id| {
+		let monitor = chain_monitor.get_monitor(channel_id).ok()?;
+		Some(monitor.current_best_block().height)
+	});
+	[onchain_wallet.current_best_block().height, output_sweeper.current_best_block().height]
+		.into_iter()
+		.chain(monitor_heights)
+		.fold(channel_manager.current_best_block().height, u32::max)
+}
+
+#[derive(Debug)]
+struct TipBelowBestBlock {
+	tip_height: u32,
+	best_block_height: u32,
+}
+
+impl fmt::Display for TipBelowBestBlock {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(
+			f,
+			"the bitcoind chain tip at height {} is below the best block height {} of the node. A sync to this tip would disconnect the blocks above it, which can close channels. Bitcoind must be at height {} or higher.",
+			self.tip_height, self.best_block_height, self.best_block_height,
+		)
+	}
+}
+
+impl std::error::Error for TipBelowBestBlock {}
+
+fn check_tip_height(tip_height: u32, best_block_height: u32) -> Result<(), TipBelowBestBlock> {
+	if tip_height < best_block_height {
+		return Err(TipBelowBestBlock { tip_height, best_block_height });
+	}
+	Ok(())
+}
+
+// The block source of a sync that moves the chain listeners to the tip. It refuses a tip below
+// `min_tip_height` when the sync fetches the tip, so the sync cannot use a lower tip.
+struct TipFloorBlockSource<'a> {
+	client: &'a BitcoindClient,
+	min_tip_height: u32,
+	logger: &'a Logger,
+}
+
+impl BlockSource for TipFloorBlockSource<'_> {
+	fn get_header<'a>(
+		&'a self, header_hash: &'a BlockHash, height_hint: Option<u32>,
+	) -> impl Future<Output = Result<BlockHeaderData, BlockSourceError>> + 'a {
+		self.client.get_header(header_hash, height_hint)
+	}
+
+	fn get_block<'a>(
+		&'a self, header_hash: &'a BlockHash,
+	) -> impl Future<Output = Result<BlockData, BlockSourceError>> + 'a {
+		self.client.get_block(header_hash)
+	}
+
+	fn get_best_block<'a>(
+		&'a self,
+	) -> impl Future<Output = Result<(BlockHash, Option<u32>), BlockSourceError>> + 'a {
+		async move {
+			let tip = validate_best_block_header(self.client).await?;
+			check_tip_height(tip.height, self.min_tip_height).map_err(|e| {
+				log_error!(self.logger, "Refusing to sync the chain listeners: {}", e);
+				BlockSourceError::transient(e)
+			})?;
+			Ok((tip.header.block_hash(), Some(tip.height)))
 		}
 	}
 }
 
 pub(super) struct BitcoindChainSource {
 	api_client: Arc<BitcoindClient>,
+	// The SPV client of the active run. Only a successful first sync of the run creates it.
 	spv_client: tokio::sync::Mutex<Option<BitcoindSpvClient>>,
-	latest_chain_tip: RwLock<Option<ValidatedBlockHeader>>,
-	wallet_polling_status: Mutex<WalletSyncStatus>,
+	// Lock `wallet_polling_status` before `runs`, and never the other way.
+	runs: Mutex<Runs>,
+	wallet_polling_status: Arc<Mutex<WalletSyncStatus>>,
 	fee_estimator: Arc<OnchainFeeEstimator>,
 	kv_store: Arc<DynStore>,
 	config: Arc<Config>,
@@ -102,13 +199,13 @@ impl BitcoindChainSource {
 			rpc_password.clone(),
 		));
 
-		let latest_chain_tip = RwLock::new(None);
 		let spv_client = tokio::sync::Mutex::new(None);
-		let wallet_polling_status = Mutex::new(WalletSyncStatus::Completed);
+		let runs = Mutex::new(Runs { begun: 0, active: None, first_sync: None });
+		let wallet_polling_status = Arc::new(Mutex::new(WalletSyncStatus::Completed));
 		Self {
 			api_client,
 			spv_client,
-			latest_chain_tip,
+			runs,
 			wallet_polling_status,
 			fee_estimator,
 			kv_store,
@@ -133,14 +230,14 @@ impl BitcoindChainSource {
 			rpc_password,
 		));
 
-		let latest_chain_tip = RwLock::new(None);
 		let spv_client = tokio::sync::Mutex::new(None);
-		let wallet_polling_status = Mutex::new(WalletSyncStatus::Completed);
+		let runs = Mutex::new(Runs { begun: 0, active: None, first_sync: None });
+		let wallet_polling_status = Arc::new(Mutex::new(WalletSyncStatus::Completed));
 
 		Self {
 			api_client,
 			spv_client,
-			latest_chain_tip,
+			runs,
 			wallet_polling_status,
 			fee_estimator,
 			kv_store,
@@ -179,16 +276,22 @@ impl BitcoindChainSource {
 	}
 
 	pub(super) async fn continuously_sync_wallets(
-		&self, mut stop_sync_receiver: tokio::sync::watch::Receiver<()>,
+		&self, run: Option<SyncRun>, mut stop_sync_receiver: tokio::sync::watch::Receiver<()>,
 		onchain_wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>,
 		chain_monitor: Arc<ChainMonitor>, output_sweeper: Arc<Sweeper>,
 	) {
-		// First register for the wallet polling status to make sure `Node::sync_wallets` calls
-		// wait on the result before proceeding.
-		let Some(initial_sync_guard) =
-			acquire_initial_wallet_sync_guard(&self.wallet_polling_status, &mut stop_sync_receiver)
-				.await
-		else {
+		// `begin_run` made the first sync of `run` the owner of the sync guard, so that a manual
+		// sync of the run waits for its result. Take only the first sync of `run`. The stop of a
+		// run does not wait for a task in its first poll, so this task can get here after the next
+		// start, when the first sync is of the next run. If there is no first sync of `run`, the
+		// run ended before this task ran.
+		let first_sync = self
+			.runs
+			.lock()
+			.expect("lock")
+			.first_sync
+			.take_if(|first_sync| Some(first_sync.run) == run);
+		let Some(FirstSync { mut min_tip_height, sync_guard, .. }) = first_sync else {
 			log_trace!(self.logger, "Stopping initial chain sync.");
 			return;
 		};
@@ -208,51 +311,27 @@ impl BitcoindChainSource {
 				return;
 			}
 
-			let onchain_wallet_best_block = onchain_wallet.current_best_block();
-			let channel_manager_best_block = channel_manager.current_best_block();
-			let sweeper_best_block = output_sweeper.current_best_block();
-
-			let mut chain_listeners = vec![
-				(onchain_wallet_best_block, &*onchain_wallet as &(dyn Listen + Send + Sync)),
-				(channel_manager_best_block, &*channel_manager as &(dyn Listen + Send + Sync)),
-				(sweeper_best_block, &*output_sweeper as &(dyn Listen + Send + Sync)),
-			];
-
-			// TODO: Eventually we might want to see if we can synchronize `ChannelMonitor`s
-			// before giving them to `ChainMonitor` it the first place. However, this isn't
-			// trivial as we load them on initialization (in the `Builder`) and only gain
-			// network access during `start`. For now, we just make sure we get the worst known
-			// block hash and sychronize them via `ChainMonitor`.
-			if let Some(worst_channel_monitor_best_block) = chain_monitor
-				.list_monitors()
-				.iter()
-				.flat_map(|channel_id| chain_monitor.get_monitor(*channel_id))
-				.map(|m| m.current_best_block())
-				.min_by_key(|b| b.height)
-			{
-				chain_listeners.push((
-					worst_channel_monitor_best_block,
-					&*chain_monitor as &(dyn Listen + Send + Sync),
-				));
-			}
+			// The floor of `start` only rises: a failed attempt can disconnect blocks from a chain
+			// listener and leave it below the floor.
+			min_tip_height = min_tip_height.max(listeners_best_block_height(
+				&onchain_wallet,
+				&channel_manager,
+				&chain_monitor,
+				&output_sweeper,
+			));
 
 			let now = SystemTime::now();
-			match synchronize_listeners(
-				self.api_client.as_ref(),
-				self.config.network,
-				chain_listeners.clone(),
-			)
-			.await
+			match self
+				.sync_listeners_to_tip(
+					min_tip_height,
+					&onchain_wallet,
+					&channel_manager,
+					&chain_monitor,
+					&output_sweeper,
+				)
+				.await
 			{
-				Ok((header_cache, chain_tip)) => {
-					let spv_client = self.new_spv_client(
-						chain_tip,
-						header_cache,
-						Arc::clone(&onchain_wallet),
-						Arc::clone(&channel_manager),
-						Arc::clone(&chain_monitor),
-						Arc::clone(&output_sweeper),
-					);
+				Ok(spv_client) => {
 					*self.spv_client.lock().await = Some(spv_client);
 					{
 						let elapsed_ms = now.elapsed().map(|d| d.as_millis()).unwrap_or(0);
@@ -261,7 +340,6 @@ impl BitcoindChainSource {
 							"Finished synchronizing listeners in {}ms",
 							elapsed_ms,
 						);
-						*self.latest_chain_tip.write().expect("lock") = Some(chain_tip);
 						let unix_time_secs_opt =
 							SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
 						update_and_persist_node_metrics(
@@ -328,7 +406,7 @@ impl BitcoindChainSource {
 		}
 
 		// Now propagate the initial result to unblock waiting subscribers.
-		initial_sync_guard.complete(Ok(()));
+		sync_guard.complete(Ok(()));
 
 		let mut chain_polling_interval =
 			tokio::time::interval(Duration::from_secs(CHAIN_POLLING_INTERVAL_SECS));
@@ -365,10 +443,9 @@ impl BitcoindChainSource {
 							return;
 						}
 						_ = self.poll_and_update_listeners(
+							run,
 							Arc::clone(&onchain_wallet),
 							Arc::clone(&channel_manager),
-							Arc::clone(&chain_monitor),
-							Arc::clone(&output_sweeper)
 						) => {}
 					}
 				}
@@ -399,6 +476,116 @@ impl BitcoindChainSource {
 		self.poll_chain_tip().await.map(|tip| tip.to_block_locator())
 	}
 
+	// Begins a run of the chain sync. `start` calls it before a manual sync of the run can start.
+	// First, the first sync of the run becomes the owner of the sync guard. A sync of an earlier run
+	// can move the chain listeners until it ends, so the floor of the first sync comes after that.
+	// The floor is the highest best block of the chain listeners. The first sync refuses a lower
+	// tip, and this check reports that refusal to the caller of `start`. A manual sync of the run
+	// waits for the first sync and never syncs the chain listeners itself. Only the first sync of
+	// the run creates the SPV client of the run, so the SPV client of an earlier run goes.
+	pub(super) async fn begin_run(
+		&self, earlier_run_sync_timeout: Duration, onchain_wallet: &Wallet,
+		channel_manager: &ChannelManager, chain_monitor: &ChainMonitor, output_sweeper: &Sweeper,
+	) -> Result<SyncRun, Error> {
+		self.end_run();
+		// On each error below, the sync guard goes and releases.
+		let sync_guard = own_sync_guard(&self.wallet_polling_status, earlier_run_sync_timeout)
+			.await
+			.map_err(|_| {
+				log_error!(
+					self.logger,
+					"Refusing to start: a chain sync of an earlier run did not end in {} seconds.",
+					earlier_run_sync_timeout.as_secs(),
+				);
+				Error::TxSyncTimeout
+			})?;
+		let min_tip_height = listeners_best_block_height(
+			onchain_wallet,
+			channel_manager,
+			chain_monitor,
+			output_sweeper,
+		);
+		let tip_height = self.poll_chain_tip().await?.height;
+		check_tip_height(tip_height, min_tip_height).map_err(|e| {
+			log_error!(self.logger, "Refusing to start: {}", e);
+			Error::TxSyncFailed
+		})?;
+		*self.spv_client.lock().await = None;
+
+		let mut runs = self.runs.lock().expect("lock");
+		runs.begun += 1;
+		let run = SyncRun(runs.begun);
+		runs.active = Some(run);
+		runs.first_sync = Some(FirstSync { run, min_tip_height, sync_guard });
+		Ok(run)
+	}
+
+	pub(super) fn current_run(&self) -> Option<SyncRun> {
+		self.runs.lock().expect("lock").active
+	}
+
+	// Ends the active run. After this, no sync of the run gets the sync guard. A first sync that no
+	// background chain sync took goes, so its sync guard releases and a manual sync that waits for
+	// it ends.
+	pub(super) fn end_run(&self) {
+		let first_sync = {
+			let mut runs = self.runs.lock().expect("lock");
+			runs.active = None;
+			runs.first_sync.take()
+		};
+		drop(first_sync);
+	}
+
+	// Moves each chain listener to the tip, and returns an SPV client at that tip. Only this
+	// function creates the SPV client, so the SPV client never starts at a tip that a chain listener
+	// has not reached. The sync refuses a tip below `min_tip_height`.
+	async fn sync_listeners_to_tip(
+		&self, min_tip_height: u32, onchain_wallet: &Arc<Wallet>,
+		channel_manager: &Arc<ChannelManager>, chain_monitor: &Arc<ChainMonitor>,
+		output_sweeper: &Arc<Sweeper>,
+	) -> Result<BitcoindSpvClient, BlockSourceError> {
+		let onchain_wallet_best_block = onchain_wallet.current_best_block();
+		let channel_manager_best_block = channel_manager.current_best_block();
+		let sweeper_best_block = output_sweeper.current_best_block();
+
+		let mut chain_listeners = vec![
+			(onchain_wallet_best_block, &**onchain_wallet as &(dyn Listen + Send + Sync)),
+			(channel_manager_best_block, &**channel_manager as &(dyn Listen + Send + Sync)),
+			(sweeper_best_block, &**output_sweeper as &(dyn Listen + Send + Sync)),
+		];
+
+		// TODO: Eventually we might want to see if we can synchronize `ChannelMonitor`s
+		// before giving them to `ChainMonitor` it the first place. However, this isn't
+		// trivial as we load them on initialization (in the `Builder`) and only gain
+		// network access during `start`. For now, we just make sure we get the worst known
+		// block hash and sychronize them via `ChainMonitor`.
+		if let Some(worst_channel_monitor_best_block) = chain_monitor
+			.list_monitors()
+			.iter()
+			.flat_map(|channel_id| chain_monitor.get_monitor(*channel_id))
+			.map(|m| m.current_best_block())
+			.min_by_key(|b| b.height)
+		{
+			chain_listeners.push((
+				worst_channel_monitor_best_block,
+				&**chain_monitor as &(dyn Listen + Send + Sync),
+			));
+		}
+
+		let block_source =
+			TipFloorBlockSource { client: &self.api_client, min_tip_height, logger: &self.logger };
+		let (header_cache, chain_tip) =
+			synchronize_listeners(&block_source, self.config.network, chain_listeners).await?;
+		Ok(self.new_spv_client(
+			chain_tip,
+			header_cache,
+			Arc::clone(onchain_wallet),
+			Arc::clone(channel_manager),
+			Arc::clone(chain_monitor),
+			Arc::clone(output_sweeper),
+		))
+	}
+
 	async fn poll_chain_tip(&self) -> Result<ValidatedBlockHeader, Error> {
 		let validate_res = tokio::time::timeout(
 			Duration::from_secs(CHAIN_POLLING_TIMEOUT_SECS),
@@ -410,25 +597,30 @@ impl BitcoindChainSource {
 			Error::TxSyncTimeout
 		})?;
 
-		match validate_res {
-			Ok(tip) => {
-				*self.latest_chain_tip.write().expect("lock") = Some(tip);
-				Ok(tip)
-			},
-			Err(e) => {
-				log_error!(self.logger, "Failed to poll for chain data: {:?}", e);
-				return Err(Error::TxSyncFailed);
-			},
-		}
+		validate_res.map_err(|e| {
+			log_error!(self.logger, "Failed to poll for chain data: {:?}", e);
+			Error::TxSyncFailed
+		})
 	}
 
 	pub(super) async fn poll_and_update_listeners(
-		&self, onchain_wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>,
-		chain_monitor: Arc<ChainMonitor>, output_sweeper: Arc<Sweeper>,
+		&self, run: Option<SyncRun>, onchain_wallet: Arc<Wallet>,
+		channel_manager: Arc<ChannelManager>,
 	) -> Result<(), Error> {
-		let receiver_res = {
+		let admission = {
 			let mut status_lock = self.wallet_polling_status.lock().expect("lock");
-			status_lock.register_or_subscribe_pending_sync()
+			// The shutdown can cancel a poll after the poll moved the chain listeners and before it
+			// moved the SPV client. So a sync runs only in the active run that admitted it. The run
+			// ends before the shutdown can cancel a poll, and this check is under the status lock.
+			// So a sync that gets the sync guard from a cancelled poll sees the end of the run.
+			let active = run.is_some() && run == self.current_run();
+			active.then(|| status_lock.register_or_subscribe_pending_sync())
+		};
+		// Log only after the release of the status lock. A custom logger can call back into the
+		// node and wait for the run lock, which `start` holds while it waits for the status lock.
+		let Some(receiver_res) = admission else {
+			log_debug!(self.logger, "Refusing a chain sync of a run that ended.");
+			return Err(Error::WalletOperationFailed);
 		};
 
 		if let Some(mut sync_receiver) = receiver_res {
@@ -440,16 +632,9 @@ impl BitcoindChainSource {
 			})?;
 		}
 		let sync_guard =
-			WalletSyncGuard::new(&self.wallet_polling_status, Error::WalletOperationFailed);
+			WalletSyncGuard::new(&*self.wallet_polling_status, Error::WalletOperationFailed);
 
-		let res = self
-			.poll_and_update_listeners_inner(
-				onchain_wallet,
-				channel_manager,
-				chain_monitor,
-				output_sweeper,
-			)
-			.await;
+		let res = self.poll_and_update_listeners_inner(onchain_wallet, channel_manager).await;
 
 		sync_guard.complete(res);
 
@@ -458,33 +643,24 @@ impl BitcoindChainSource {
 
 	async fn poll_and_update_listeners_inner(
 		&self, onchain_wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>,
-		chain_monitor: Arc<ChainMonitor>, output_sweeper: Arc<Sweeper>,
 	) -> Result<(), Error> {
 		let mut spv_client_lock = self.spv_client.lock().await;
-		if spv_client_lock.is_none() {
-			let latest_chain_tip_opt = self.latest_chain_tip.read().expect("lock").clone();
-			let chain_tip = if let Some(tip) = latest_chain_tip_opt {
-				tip
-			} else {
-				self.poll_chain_tip().await?
-			};
-			*spv_client_lock = Some(self.new_spv_client(
-				chain_tip,
-				HeaderCache::new(),
-				Arc::clone(&onchain_wallet),
-				Arc::clone(&channel_manager),
-				chain_monitor,
-				output_sweeper,
-			));
-		}
-		let spv_client = spv_client_lock.as_mut().expect("initialized above");
+		let Some(spv_client) = spv_client_lock.as_mut() else {
+			// The first sync of the run owns the sync guard until it creates the SPV client of the
+			// run. So a sync gets here only when the first sync went without success while the run
+			// stays active, for example in a panic.
+			log_error!(
+				self.logger,
+				"Failed to poll for chain data: the first sync of this run did not complete."
+			);
+			return Err(Error::TxSyncFailed);
+		};
 
 		let now = SystemTime::now();
 		match spv_client.poll_best_tip().await {
-			Ok((ChainTip::Better(tip), true)) => {
+			Ok((ChainTip::Better(_), true)) => {
 				let elapsed_ms = now.elapsed().map(|d| d.as_millis()).unwrap_or(0);
 				log_trace!(self.logger, "Finished polling best tip in {}ms", elapsed_ms);
-				*self.latest_chain_tip.write().expect("lock") = Some(tip);
 			},
 			Ok(_) => {},
 			Err(e) => {
@@ -1619,7 +1795,9 @@ impl std::error::Error for BitcoindClientError {}
 #[cfg(test)]
 mod tests {
 	use std::collections::HashSet;
-	use std::sync::Mutex;
+	use std::future::Future;
+	use std::sync::{Arc, Mutex};
+	use std::task::Poll;
 	use std::time::Duration;
 
 	use bitcoin::hashes::Hash;
@@ -1631,35 +1809,31 @@ mod tests {
 	use serde_json::json;
 
 	use crate::chain::bitcoind::{
-		acquire_initial_wallet_sync_guard, FeeResponse, GetMempoolEntryResponse,
-		GetRawMempoolResponse, GetRawTransactionResponse, MempoolMinFeeResponse,
+		own_sync_guard, FeeResponse, GetMempoolEntryResponse, GetRawMempoolResponse,
+		GetRawTransactionResponse, MempoolMinFeeResponse,
 	};
 	use crate::chain::{WalletSyncGuard, WalletSyncStatus};
 	use crate::Error;
 
 	#[tokio::test]
-	async fn initial_sync_waits_for_in_progress_sync() {
-		let status = Mutex::new(WalletSyncStatus::Completed);
+	async fn sync_ownership_waits_for_in_progress_sync() {
+		let status = Arc::new(Mutex::new(WalletSyncStatus::Completed));
 		assert!(status.lock().expect("lock").register_or_subscribe_pending_sync().is_none());
-		let in_progress_guard = WalletSyncGuard::new(&status, Error::WalletOperationFailed);
-		let (_stop_sender, mut stop_receiver) = tokio::sync::watch::channel(());
-		let mut acquire_guard =
-			Box::pin(acquire_initial_wallet_sync_guard(&status, &mut stop_receiver));
+		let in_progress_guard = WalletSyncGuard::new(&*status, Error::WalletOperationFailed);
+		// The bound only detects a failed wait.
+		let mut ownership = Box::pin(own_sync_guard(&status, Duration::from_secs(60)));
 
-		let early_result =
-			tokio::time::timeout(Duration::from_millis(10), acquire_guard.as_mut()).await;
-		assert!(early_result.is_err(), "background sync should wait for the active sync");
+		// The first poll subscribes to the in-progress sync, and then waits for its end.
+		let first_poll = std::future::poll_fn(|cx| Poll::Ready(ownership.as_mut().poll(cx))).await;
+		assert!(first_poll.is_pending(), "the new owner should wait for the active sync");
 
 		in_progress_guard.complete(Ok(()));
-		let acquired_guard = tokio::time::timeout(Duration::from_secs(1), acquire_guard)
-			.await
-			.expect("background sync should resume")
-			.expect("background sync should acquire the sync guard");
+		let sync_guard = ownership.await.expect("the new owner should resume");
 		assert!(
 			matches!(*status.lock().expect("lock"), WalletSyncStatus::InProgress { .. }),
-			"background sync should own the next sync"
+			"the new owner should own the next sync"
 		);
-		acquired_guard.complete(Ok(()));
+		sync_guard.complete(Ok(()));
 	}
 
 	prop_compose! {
@@ -1827,5 +2001,631 @@ mod tests {
 			prop_assert_eq!(decoded.0, expected);
 		}
 
+	}
+}
+
+#[cfg(test)]
+mod tip_floor_tests {
+	use std::future::Future;
+	use std::sync::{mpsc, Arc, Mutex, OnceLock};
+	use std::task::Poll;
+	use std::time::{Duration, Instant};
+
+	use bitcoin::{BlockHash, Network};
+	use electrsd::corepc_node;
+	use lightning::chain::Listen;
+	use serde_json::json;
+
+	use super::{BitcoindChainSource, EARLIER_RUN_SYNC_TIMEOUT_SECS};
+	use crate::builder::NodeBuilder;
+	use crate::chain::{ChainSourceKind, SyncRun, WalletSyncGuard, WalletSyncStatus};
+	use crate::entropy::NodeEntropy;
+	use crate::io::test_utils::InMemoryStore;
+	use crate::logger::{LogRecord, LogWriter};
+	use crate::{Error, Node};
+
+	const FINISHED: &str = "Finished synchronizing listeners";
+	const REFUSED_RUN: &str = "Refusing a chain sync of a run that ended";
+
+	fn refused_sync(tip_height: u32, best_block_height: u32) -> String {
+		format!(
+			"Refusing to sync the chain listeners: the bitcoind chain tip at height {} is below the best block height {} of the node",
+			tip_height, best_block_height,
+		)
+	}
+
+	// Sends each log message to a channel, so that a test can wait for a message.
+	struct ChannelLogWriter(mpsc::Sender<String>);
+
+	impl LogWriter for ChannelLogWriter {
+		fn log(&self, record: LogRecord) {
+			// The send fails only after the test dropped the receiver and stopped reading.
+			let _ = self.0.send(record.args.to_string());
+		}
+	}
+
+	// Returns the first new log message that contains one of `messages`.
+	fn wait_for_log(logs: &mpsc::Receiver<String>, messages: &[&str]) -> String {
+		let deadline = Instant::now() + Duration::from_secs(60);
+		loop {
+			let timeout = deadline.saturating_duration_since(Instant::now());
+			let log = logs.recv_timeout(timeout).expect("the expected log message");
+			if messages.iter().any(|message| log.contains(message)) {
+				return log;
+			}
+		}
+	}
+
+	fn start_bitcoind() -> corepc_node::Node {
+		let exe = std::env::var("BITCOIND_EXE")
+			.ok()
+			.or_else(|| corepc_node::downloaded_exe_path().ok())
+			.expect("set BITCOIND_EXE or enable a bitcoind version feature");
+		let mut conf = corepc_node::Conf::default();
+		conf.network = "regtest";
+		corepc_node::Node::with_conf(exe, &conf).expect("start bitcoind")
+	}
+
+	fn mine_block(bitcoind: &corepc_node::Node) -> BlockHash {
+		let address = bitcoind.client.new_address().expect("new address");
+		bitcoind.client.generate_to_address(1, &address).expect("mine a block");
+		bitcoind.client.best_block_hash().expect("best block hash")
+	}
+
+	fn reconsider_block(bitcoind: &corepc_node::Node, block_hash: BlockHash) {
+		let _: serde_json::Value = bitcoind
+			.client
+			.call("reconsiderblock", &[json!(block_hash)])
+			.expect("reconsider the block");
+	}
+
+	fn build_node(bitcoind: &corepc_node::Node) -> (Node, mpsc::Receiver<String>) {
+		let (log_sender, logs) = mpsc::channel();
+		(build_node_with_log_writer(bitcoind, Arc::new(ChannelLogWriter(log_sender))), logs)
+	}
+
+	fn build_node_with_log_writer(
+		bitcoind: &corepc_node::Node, log_writer: Arc<dyn LogWriter>,
+	) -> Node {
+		let rpc_socket = bitcoind.params.rpc_socket;
+		let cookie = bitcoind.params.get_cookie_values().expect("read cookie").expect("cookie");
+		let mut builder = NodeBuilder::new();
+		builder
+			.set_network(Network::Regtest)
+			.set_chain_source_bitcoind_rpc(
+				rpc_socket.ip().to_string(),
+				rpc_socket.port(),
+				cookie.user,
+				cookie.password,
+				None,
+			)
+			.set_custom_logger(log_writer);
+		#[cfg(not(feature = "uniffi"))]
+		let node_entropy = NodeEntropy::from_seed_bytes([42; 64]);
+		#[cfg(feature = "uniffi")]
+		let node_entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).expect("entropy");
+		builder.build_with_store(node_entropy, InMemoryStore::new()).expect("build")
+	}
+
+	fn bitcoind_source(node: &Node) -> &BitcoindChainSource {
+		let ChainSourceKind::Bitcoind(source) = &node.chain_source.kind else {
+			panic!("the node syncs from bitcoind");
+		};
+		source
+	}
+
+	// The part of `start` that begins the chain sync run.
+	fn begin_run(node: &Node) -> Result<SyncRun, Error> {
+		let earlier_run_sync_timeout = Duration::from_secs(EARLIER_RUN_SYNC_TIMEOUT_SECS);
+		node.runtime.block_on(begin_run_within(node, earlier_run_sync_timeout))
+	}
+
+	// A task on the node runtime. Drop aborts the task and waits for its end, also after a failed
+	// assertion, so that the task does not outlive the node.
+	struct NodeTask<'a, T> {
+		node: &'a Node,
+		task: Option<tokio::task::JoinHandle<T>>,
+	}
+
+	impl<T> NodeTask<'_, T> {
+		fn join(mut self) -> T {
+			let task = self.task.take().expect("the task is joined once");
+			self.node.runtime.block_on(task).expect("the task ends")
+		}
+	}
+
+	impl<T> Drop for NodeTask<'_, T> {
+		fn drop(&mut self) {
+			if let Some(task) = self.task.take() {
+				task.abort();
+				// An aborted task ends with a cancellation error, which tells nothing new.
+				let _ = self.node.runtime.block_on(task);
+			}
+		}
+	}
+
+	// The background chain sync of `start`, which gets the active run. It runs until the drop of the
+	// task.
+	fn spawn_first_sync(node: &Node) -> NodeTask<'_, ()> {
+		let run = node.chain_source.current_run();
+		let (stop_sender, stop_receiver) = tokio::sync::watch::channel(());
+		let chain_source = Arc::clone(&node.chain_source);
+		let wallet = Arc::clone(&node.wallet);
+		let channel_manager = Arc::clone(&node.channel_manager);
+		let chain_monitor = Arc::clone(&node.chain_monitor);
+		let output_sweeper = Arc::clone(&node.output_sweeper);
+		let task = node.runtime.handle().spawn(async move {
+			// The sync stops when its stop channel closes, so keep the channel open.
+			let _stop_sender = stop_sender;
+			chain_source
+				.continuously_sync_wallets(
+					run,
+					stop_receiver,
+					wallet,
+					channel_manager,
+					chain_monitor,
+					output_sweeper,
+				)
+				.await
+		});
+		NodeTask { node, task: Some(task) }
+	}
+
+	// The background chain sync of `run`, which starts after the stop of `run`. The stop does not
+	// wait for a task that is in its first poll, so the task can start after the next start. Returns
+	// at the end of the task.
+	fn run_late_background_sync(node: &Node, run: SyncRun) {
+		let (stop_sender, stop_receiver) = tokio::sync::watch::channel(());
+		// The stop of `run` sent the stop signal before the task ran.
+		stop_sender.send(()).expect("the receiver is open");
+		let sync = node.chain_source.continuously_sync_wallets(
+			Some(run),
+			stop_receiver,
+			Arc::clone(&node.wallet),
+			Arc::clone(&node.channel_manager),
+			Arc::clone(&node.chain_monitor),
+			Arc::clone(&node.output_sweeper),
+		);
+		// The bound only detects a task that does not end.
+		node.runtime
+			.block_on(async { tokio::time::timeout(Duration::from_secs(10), sync).await })
+			.expect("the background chain sync of a stopped run ends");
+	}
+
+	// A manual sync, as `Node::sync_wallets` runs it. Returns after the first poll of the sync, so
+	// the sync is at the sync guard before the background chain sync starts.
+	fn start_manual_sync(node: &Node) -> NodeTask<'_, Result<(), Error>> {
+		let chain_source = Arc::clone(&node.chain_source);
+		let wallet = Arc::clone(&node.wallet);
+		let channel_manager = Arc::clone(&node.channel_manager);
+		let run = chain_source.current_run();
+		let mut manual_sync = Box::pin(async move {
+			chain_source.poll_and_update_listeners(run, wallet, channel_manager).await
+		});
+		let first_poll = node
+			.runtime
+			.block_on(std::future::poll_fn(|cx| Poll::Ready(manual_sync.as_mut().poll(cx))));
+		assert!(first_poll.is_pending(), "the manual sync ended before the first sync");
+		NodeTask { node, task: Some(node.runtime.handle().spawn(manual_sync)) }
+	}
+
+	// Makes the test the owner of the sync guard, as a sync of an earlier run.
+	fn own_sync_guard(node: &Node) -> WalletSyncGuard<&Mutex<WalletSyncStatus>> {
+		let status = &*bitcoind_source(node).wallet_polling_status;
+		let pending_sync = status.lock().expect("lock").register_or_subscribe_pending_sync();
+		assert!(pending_sync.is_none(), "no sync owns the sync guard");
+		WalletSyncGuard::new(status, Error::WalletOperationFailed)
+	}
+
+	// `begin_run` with a bound on the wait for a sync of an earlier run.
+	fn begin_run_within(
+		node: &Node, earlier_run_sync_timeout: Duration,
+	) -> impl Future<Output = Result<SyncRun, Error>> + '_ {
+		bitcoind_source(node).begin_run(
+			earlier_run_sync_timeout,
+			&node.wallet,
+			&node.channel_manager,
+			&node.chain_monitor,
+			&node.output_sweeper,
+		)
+	}
+
+	// `begin_run` on the node runtime. Returns after the first poll of `begin_run`.
+	fn start_begin_run(node: &Node) -> NodeTask<'_, Result<Option<SyncRun>, Error>> {
+		let chain_source = Arc::clone(&node.chain_source);
+		let wallet = Arc::clone(&node.wallet);
+		let channel_manager = Arc::clone(&node.channel_manager);
+		let chain_monitor = Arc::clone(&node.chain_monitor);
+		let output_sweeper = Arc::clone(&node.output_sweeper);
+		let mut begin = Box::pin(async move {
+			chain_source.begin_run(&wallet, &channel_manager, &chain_monitor, &output_sweeper).await
+		});
+		let first_poll =
+			node.runtime.block_on(std::future::poll_fn(|cx| Poll::Ready(begin.as_mut().poll(cx))));
+		assert!(first_poll.is_pending(), "begin_run ended before the earlier sync");
+		NodeTask { node, task: Some(node.runtime.handle().spawn(begin)) }
+	}
+
+	// The admission of a manual sync by `Node::sync_wallets`.
+	fn admit_manual_sync(node: &Node) -> Option<SyncRun> {
+		node.chain_source.current_run()
+	}
+
+	// A manual sync that the node admitted before. Returns `None` if the sync does not end in 10
+	// seconds.
+	fn manual_sync(node: &Node, admission: Option<SyncRun>) -> Option<Result<(), Error>> {
+		let sync = node.chain_source.poll_and_update_listeners(
+			admission,
+			Arc::clone(&node.wallet),
+			Arc::clone(&node.channel_manager),
+		);
+		node.runtime
+			.block_on(async { tokio::time::timeout(Duration::from_secs(10), sync).await })
+			.ok()
+	}
+
+	// The part of the stop of the node that ends the chain sync run.
+	fn end_run(node: &Node) {
+		node.chain_source.begin_shutdown();
+	}
+
+	// The first sync of the active run goes without success, and the run stays active. A panic of
+	// the background chain sync does this.
+	fn abandon_first_sync(node: &Node) {
+		let first_sync = bitcoind_source(node).runs.lock().expect("lock").first_sync.take();
+		assert!(first_sync.is_some(), "the run has a first sync");
+	}
+
+	fn lock_spv_client(
+		node: &Node,
+	) -> tokio::sync::MutexGuard<'_, Option<super::BitcoindSpvClient>> {
+		node.runtime.block_on(bitcoind_source(node).spv_client.lock())
+	}
+
+	// Connects a block to the chain listeners, as a sync does.
+	fn connect_block(node: &Node, block: &bitcoin::Block, height: u32) {
+		node.wallet.block_connected(block, height);
+		node.channel_manager.block_connected(block, height);
+		node.output_sweeper.block_connected(block, height);
+	}
+
+	// After a crash between two writes, the wallet can lead the channel manager.
+	#[test]
+	fn start_refuses_a_tip_below_a_leading_wallet() {
+		let bitcoind = start_bitcoind();
+		mine_block(&bitcoind);
+		let (node, logs) = build_node(&bitcoind);
+		let manager_height = node.channel_manager.current_best_block().height;
+		let block_hash = mine_block(&bitcoind);
+		let block = bitcoind.client.get_block(block_hash).expect("block");
+		node.wallet.block_connected(&block, manager_height + 1);
+		bitcoind.client.invalidate_block(block_hash).expect("invalidate the wallet block");
+
+		assert_eq!(node.start(), Err(Error::TxSyncFailed));
+		assert!(!node.status().is_running);
+		wait_for_log(
+			&logs,
+			&[&format!(
+				"Refusing to start: the bitcoind chain tip at height {} is below the best block height {} of the node",
+				manager_height,
+				manager_height + 1,
+			)],
+		);
+	}
+
+	// The tip can fall after the start check. The first sync must refuse that tip by itself.
+	#[test]
+	fn first_sync_refuses_a_tip_that_fell_after_the_start_check() {
+		let bitcoind = start_bitcoind();
+		mine_block(&bitcoind);
+		mine_block(&bitcoind);
+		let (node, logs) = build_node(&bitcoind);
+		let best_block = node.channel_manager.current_best_block();
+		begin_run(&node).expect("the tip is at the best block");
+		bitcoind.client.invalidate_block(best_block.block_hash).expect("invalidate the tip");
+
+		let first_sync = spawn_first_sync(&node);
+		let refused = refused_sync(best_block.height - 1, best_block.height);
+		let log = wait_for_log(&logs, &[FINISHED, &refused]);
+		assert!(log.contains(&refused), "the first sync used a lower tip: {}", log);
+		assert_eq!(node.channel_manager.current_best_block().block_hash, best_block.block_hash);
+		assert_eq!(node.wallet.current_best_block().block_hash, best_block.block_hash);
+
+		// At the best block again, the retry of the first sync completes. The retry comes after the
+		// real backoff of the first sync. The node runtime has many threads, so the test cannot
+		// pause its clock.
+		reconsider_block(&bitcoind, best_block.block_hash);
+		wait_for_log(&logs, &[FINISHED]);
+		assert_eq!(node.channel_manager.current_best_block().block_hash, best_block.block_hash);
+		drop(first_sync);
+	}
+
+	// A failed sync attempt can disconnect blocks from chain listeners and then fail. The floor of
+	// the first sync comes from `start`, so the listeners that fell back do not lower it.
+	#[test]
+	fn first_sync_keeps_the_floor_of_start_when_listeners_fall_back() {
+		let bitcoind = start_bitcoind();
+		mine_block(&bitcoind);
+		let (node, logs) = build_node(&bitcoind);
+		let fork_point = node.channel_manager.current_best_block();
+		let block_hash = mine_block(&bitcoind);
+		let block = bitcoind.client.get_block(block_hash).expect("block");
+		// The wallet lags the channel manager and the sweeper by one block.
+		node.channel_manager.block_connected(&block, fork_point.height + 1);
+		node.output_sweeper.block_connected(&block, fork_point.height + 1);
+		begin_run(&node).expect("the tip is at the best block");
+
+		node.channel_manager.blocks_disconnected(fork_point);
+		node.output_sweeper.blocks_disconnected(fork_point);
+		bitcoind.client.invalidate_block(block_hash).expect("invalidate the tip");
+		let first_sync = spawn_first_sync(&node);
+		let refused = refused_sync(fork_point.height, fork_point.height + 1);
+		let log = wait_for_log(&logs, &[FINISHED, &refused]);
+		assert!(log.contains(&refused), "the first sync used a lower floor: {}", log);
+
+		// The real backoff of the first sync comes before the retry, see above.
+		reconsider_block(&bitcoind, block_hash);
+		wait_for_log(&logs, &[FINISHED]);
+		assert_eq!(node.channel_manager.current_best_block().block_hash, block_hash);
+		assert_eq!(node.wallet.current_best_block().block_hash, block_hash);
+		drop(first_sync);
+	}
+
+	// A manual sync can reach the sync guard before the background chain sync of `start` does.
+	#[test]
+	fn manual_sync_before_the_first_sync_does_not_skip_a_block() {
+		let bitcoind = start_bitcoind();
+		mine_block(&bitcoind);
+		let (node, _logs) = build_node(&bitcoind);
+		let tip = mine_block(&bitcoind);
+		begin_run(&node).expect("the tip is above the best block");
+
+		let manual_sync = start_manual_sync(&node);
+		let first_sync = spawn_first_sync(&node);
+		assert_eq!(manual_sync.join(), Ok(()));
+		assert_eq!(node.channel_manager.current_best_block().block_hash, tip);
+		assert_eq!(node.wallet.current_best_block().block_hash, tip);
+		assert_eq!(node.output_sweeper.current_best_block().block_hash, tip);
+		drop(first_sync);
+	}
+
+	// A manual sync never syncs the chain listeners itself. It waits for the first sync of the run
+	// and returns its result.
+	#[test]
+	fn manual_sync_waits_for_the_first_sync() {
+		let bitcoind = start_bitcoind();
+		mine_block(&bitcoind);
+		mine_block(&bitcoind);
+		let (node, logs) = build_node(&bitcoind);
+		let best_block = node.channel_manager.current_best_block();
+		begin_run(&node).expect("the tip is at the best block");
+		bitcoind.client.invalidate_block(best_block.block_hash).expect("invalidate the tip");
+
+		let manual_sync = start_manual_sync(&node);
+		let first_sync = spawn_first_sync(&node);
+		wait_for_log(&logs, &[&refused_sync(best_block.height - 1, best_block.height)]);
+		assert_eq!(node.channel_manager.current_best_block().block_hash, best_block.block_hash);
+
+		// The real backoff of the first sync comes before the retry, see above.
+		reconsider_block(&bitcoind, best_block.block_hash);
+		assert_eq!(manual_sync.join(), Ok(()));
+		assert_eq!(node.channel_manager.current_best_block().block_hash, best_block.block_hash);
+		drop(first_sync);
+	}
+
+	// The first sync of a run can go without success, for example in a panic, after it moved the
+	// chain listeners ahead of the SPV client of an earlier run. A manual sync of the run must not
+	// use that SPV client.
+	#[test]
+	fn restart_does_not_reuse_the_spv_client_of_an_earlier_run() {
+		let bitcoind = start_bitcoind();
+		mine_block(&bitcoind);
+		let (node, logs) = build_node(&bitcoind);
+		begin_run(&node).expect("the tip is at the best block");
+		let first_sync = spawn_first_sync(&node);
+		wait_for_log(&logs, &[FINISHED]);
+		drop(first_sync);
+
+		// The first sync of the second run connected two blocks, and then went without success.
+		// The channel manager accepts its best block again as a rescan, so one block is not
+		// enough.
+		begin_run(&node).expect("the tip is at the best block");
+		for _ in 0..2 {
+			let block = bitcoind.client.get_block(mine_block(&bitcoind)).expect("block");
+			connect_block(&node, &block, node.channel_manager.current_best_block().height + 1);
+		}
+		abandon_first_sync(&node);
+		// A manual sync of the second run gets the sync guard after the first sync went.
+		assert_eq!(manual_sync(&node, admit_manual_sync(&node)), Some(Err(Error::TxSyncFailed)));
+
+		let tip = mine_block(&bitcoind);
+		begin_run(&node).expect("the tip is above the best block");
+		let waiting_sync = start_manual_sync(&node);
+		let first_sync = spawn_first_sync(&node);
+		assert_eq!(waiting_sync.join(), Ok(()));
+		assert_eq!(node.channel_manager.current_best_block().block_hash, tip);
+		assert_eq!(node.wallet.current_best_block().block_hash, tip);
+		assert_eq!(node.output_sweeper.current_best_block().block_hash, tip);
+		drop(first_sync);
+	}
+
+	// A sync of an earlier run can still move the chain listeners when `start` begins the run.
+	// `start` must check the tip against the best block that the listeners have after that sync.
+	#[test]
+	fn start_checks_the_tip_after_an_earlier_sync_ends() {
+		let bitcoind = start_bitcoind();
+		mine_block(&bitcoind);
+		let (node, logs) = build_node(&bitcoind);
+		let best_block = node.channel_manager.current_best_block();
+		let block_hash = mine_block(&bitcoind);
+		let block = bitcoind.client.get_block(block_hash).expect("block");
+		bitcoind.client.invalidate_block(block_hash).expect("invalidate the block");
+
+		let earlier_sync = own_sync_guard(&node);
+		let begin = start_begin_run(&node);
+		// The earlier sync connects the block that bitcoind no longer has, and then ends.
+		connect_block(&node, &block, best_block.height + 1);
+		earlier_sync.complete(Ok(()));
+		assert_eq!(
+			begin.join(),
+			Err(Error::TxSyncFailed),
+			"start used the best block from before the earlier sync ended"
+		);
+		wait_for_log(
+			&logs,
+			&[&format!(
+				"Refusing to start: the bitcoind chain tip at height {} is below the best block height {} of the node",
+				best_block.height,
+				best_block.height + 1,
+			)],
+		);
+
+		// The refused start released the sync guard, so a retry gets it.
+		reconsider_block(&bitcoind, block_hash);
+		begin_run(&node).expect("the tip is at the best block");
+	}
+
+	// A stop can cancel a poll after the poll moved the chain listeners and before it moved the SPV
+	// client. A manual sync that the run admitted before the stop must not use that SPV client.
+	#[test]
+	fn manual_sync_of_an_ended_run_does_not_use_the_spv_client() {
+		let bitcoind = start_bitcoind();
+		mine_block(&bitcoind);
+		let (node, logs) = build_node(&bitcoind);
+		begin_run(&node).expect("the tip is at the best block");
+		let first_sync = spawn_first_sync(&node);
+		wait_for_log(&logs, &[FINISHED]);
+		let admission = admit_manual_sync(&node);
+
+		// The stop cancels a poll that moved the chain listeners two blocks ahead of the SPV
+		// client. No block came after the first sync, so the background chain sync stops without a
+		// change.
+		end_run(&node);
+		drop(first_sync);
+		for _ in 0..2 {
+			let block = bitcoind.client.get_block(mine_block(&bitcoind)).expect("block");
+			connect_block(&node, &block, node.channel_manager.current_best_block().height + 1);
+		}
+
+		// The manual sync gets to the sync guard after the stop. While the test holds the SPV
+		// client, a sync that uses the SPV client cannot end.
+		let spv_client = lock_spv_client(&node);
+		assert_eq!(
+			manual_sync(&node, admission),
+			Some(Err(Error::WalletOperationFailed)),
+			"the manual sync of the ended run used the SPV client"
+		);
+		drop(spv_client);
+
+		// The next run has its own SPV client. The manual sync of the earlier run cannot use it.
+		begin_run(&node).expect("the tip is at the best block");
+		let first_sync = spawn_first_sync(&node);
+		wait_for_log(&logs, &[FINISHED]);
+		// No block came after the first sync, so the background chain sync stops without a change.
+		// The manual syncs below then poll by themselves.
+		drop(first_sync);
+		assert_eq!(manual_sync(&node, admission), Some(Err(Error::WalletOperationFailed)));
+		let tip = mine_block(&bitcoind);
+		assert_eq!(manual_sync(&node, admit_manual_sync(&node)), Some(Ok(())));
+		assert_eq!(node.channel_manager.current_best_block().block_hash, tip);
+		assert_eq!(node.wallet.current_best_block().block_hash, tip);
+		assert_eq!(node.output_sweeper.current_best_block().block_hash, tip);
+	}
+
+	// A stop of the node cannot interrupt `start`. So `start` waits for a sync of an earlier run
+	// only up to a bound, and then fails with an error that a retry can clear.
+	#[test]
+	fn start_waits_for_an_earlier_sync_only_up_to_a_bound() {
+		let bitcoind = start_bitcoind();
+		mine_block(&bitcoind);
+		let (node, logs) = build_node(&bitcoind);
+		let earlier_sync = own_sync_guard(&node);
+
+		// With a bound of zero, the test does not wait in real time. The outer bound only detects
+		// a wait without a bound.
+		let begin = node.runtime.block_on(async {
+			let begin = begin_run_within(&node, Duration::ZERO);
+			tokio::time::timeout(Duration::from_secs(10), begin).await
+		});
+		assert_eq!(
+			begin.ok(),
+			Some(Err(Error::TxSyncTimeout)),
+			"start waited for the earlier sync without a bound"
+		);
+		wait_for_log(&logs, &["Refusing to start: a chain sync of an earlier run did not end"]);
+
+		// After the earlier sync ends, a retry of `start` succeeds.
+		earlier_sync.complete(Ok(()));
+		begin_run(&node).expect("no sync owns the sync guard");
+	}
+
+	// The stop of a run does not wait for a background chain sync that is in its first poll. That
+	// task can look for its first sync after the next start. It must leave the first sync of the
+	// next run, so that the next run syncs the chain listeners.
+	#[test]
+	fn a_late_background_sync_does_not_take_the_first_sync_of_the_next_run() {
+		let bitcoind = start_bitcoind();
+		mine_block(&bitcoind);
+		let (node, _logs) = build_node(&bitcoind);
+		// The background chain sync of the first run does not start before the stop.
+		let first_run = begin_run(&node).expect("the tip is at the best block");
+		end_run(&node);
+		let tip = mine_block(&bitcoind);
+		begin_run(&node).expect("the tip is above the best block");
+
+		run_late_background_sync(&node, first_run);
+		let first_sync = spawn_first_sync(&node);
+		assert_eq!(
+			manual_sync(&node, admit_manual_sync(&node)),
+			Some(Ok(())),
+			"the next run lost its first sync"
+		);
+		assert_eq!(node.channel_manager.current_best_block().block_hash, tip);
+		assert_eq!(node.wallet.current_best_block().block_hash, tip);
+		assert_eq!(node.output_sweeper.current_best_block().block_hash, tip);
+		drop(first_sync);
+	}
+
+	// Records, for each refusal of a sync of an ended run, whether the sync status was free when the
+	// sync logged the refusal.
+	#[derive(Default)]
+	struct SyncStatusProbe {
+		status: OnceLock<Arc<Mutex<WalletSyncStatus>>>,
+		free_at_refusal: Mutex<Vec<bool>>,
+	}
+
+	impl LogWriter for SyncStatusProbe {
+		fn log(&self, record: LogRecord) {
+			if !record.args.to_string().contains(REFUSED_RUN) {
+				return;
+			}
+			let status = self.status.get().expect("the test gives the sync status after the build");
+			let free = status.try_lock().is_ok();
+			self.free_at_refusal.lock().expect("lock").push(free);
+		}
+	}
+
+	// A custom logger can call back into the node, for example `Node::status`, and wait for the run
+	// lock. `start` holds the run lock while it waits for the sync status, and a timeout cannot end
+	// the wait for a lock. So a sync of an ended run must release the sync status before it logs.
+	#[test]
+	fn refused_sync_logs_after_it_releases_the_sync_status() {
+		let bitcoind = start_bitcoind();
+		mine_block(&bitcoind);
+		let probe = Arc::new(SyncStatusProbe::default());
+		let log_writer: Arc<dyn LogWriter> = probe.clone();
+		let node = build_node_with_log_writer(&bitcoind, log_writer);
+		let status = Arc::clone(&bitcoind_source(&node).wallet_polling_status);
+		assert!(probe.status.set(status).is_ok(), "the test gives the sync status once");
+		begin_run(&node).expect("the tip is at the best block");
+		let admission = admit_manual_sync(&node);
+		end_run(&node);
+
+		assert_eq!(manual_sync(&node, admission), Some(Err(Error::WalletOperationFailed)));
+		assert_eq!(
+			*probe.free_at_refusal.lock().expect("lock"),
+			vec![true],
+			"the sync logged its refusal while it held the sync status"
+		);
 	}
 }

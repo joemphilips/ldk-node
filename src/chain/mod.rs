@@ -15,6 +15,7 @@ mod esplora;
 #[cfg(feature = "chain-esplora")]
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -71,19 +72,27 @@ fn dummy_package() -> [bitcoin::Transaction; 2] {
 	[parent, child]
 }
 
+/// A run of the node, from its start until its shutdown begins. A bitcoind chain source syncs the
+/// chain listeners only in the active run that admitted the sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "chain-bitcoind"), allow(dead_code))]
+pub(crate) struct SyncRun(u64);
+
 pub(crate) enum WalletSyncStatus {
 	Completed,
 	InProgress { subscribers: tokio::sync::broadcast::Sender<Result<(), Error>> },
 }
 
-pub(crate) struct WalletSyncGuard<'a> {
-	status: &'a Mutex<WalletSyncStatus>,
+// The owner of a registered sync. `S` is a reference to the sync status, or an `Arc` of it for a
+// guard that moves between tasks.
+pub(crate) struct WalletSyncGuard<S: Deref<Target = Mutex<WalletSyncStatus>>> {
+	status: S,
 	cancellation_error: Error,
 	active: bool,
 }
 
-impl<'a> WalletSyncGuard<'a> {
-	pub(crate) fn new(status: &'a Mutex<WalletSyncStatus>, cancellation_error: Error) -> Self {
+impl<S: Deref<Target = Mutex<WalletSyncStatus>>> WalletSyncGuard<S> {
+	pub(crate) fn new(status: S, cancellation_error: Error) -> Self {
 		Self { status, cancellation_error, active: true }
 	}
 
@@ -93,7 +102,7 @@ impl<'a> WalletSyncGuard<'a> {
 	}
 }
 
-impl Drop for WalletSyncGuard<'_> {
+impl<S: Deref<Target = Mutex<WalletSyncStatus>>> Drop for WalletSyncGuard<S> {
 	fn drop(&mut self) {
 		if self.active {
 			self.status
@@ -263,6 +272,48 @@ impl ChainSource {
 		Ok(())
 	}
 
+	/// Begins the chain sync run, before a manual sync of the run can start, and returns the run.
+	/// `start` gives the run to the background chain sync of the run. Only a bitcoind chain source
+	/// has a run to begin.
+	pub(crate) async fn begin_run(
+		&self, onchain_wallet: &Wallet, channel_manager: &ChannelManager,
+		chain_monitor: &ChainMonitor, output_sweeper: &Sweeper,
+	) -> Result<Option<SyncRun>, Error> {
+		#[cfg(not(feature = "chain-bitcoind"))]
+		let _ = (onchain_wallet, channel_manager, chain_monitor, output_sweeper);
+
+		match &self.kind {
+			#[cfg(feature = "chain-esplora")]
+			ChainSourceKind::Esplora(_) => Ok(None),
+			#[cfg(feature = "chain-electrum")]
+			ChainSourceKind::Electrum(_) => Ok(None),
+			#[cfg(feature = "chain-bitcoind")]
+			ChainSourceKind::Bitcoind(bitcoind_chain_source) => bitcoind_chain_source
+				.begin_run(
+					Duration::from_secs(bitcoind::EARLIER_RUN_SYNC_TIMEOUT_SECS),
+					onchain_wallet,
+					channel_manager,
+					chain_monitor,
+					output_sweeper,
+				)
+				.await
+				.map(Some),
+		}
+	}
+
+	/// Returns the active run of a bitcoind chain source. `Node::sync_wallets` admits a sync in this
+	/// run.
+	pub(crate) fn current_run(&self) -> Option<SyncRun> {
+		match &self.kind {
+			#[cfg(feature = "chain-esplora")]
+			ChainSourceKind::Esplora(_) => None,
+			#[cfg(feature = "chain-electrum")]
+			ChainSourceKind::Electrum(_) => None,
+			#[cfg(feature = "chain-bitcoind")]
+			ChainSourceKind::Bitcoind(bitcoind_chain_source) => bitcoind_chain_source.current_run(),
+		}
+	}
+
 	pub(crate) fn stop(&self) {
 		match &self.kind {
 			#[cfg(feature = "chain-electrum")]
@@ -275,12 +326,16 @@ impl ChainSource {
 
 	pub(crate) fn begin_shutdown(&self) {
 		match &self.kind {
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum(electrum_chain_source) => electrum_chain_source.begin_shutdown(),
-			_ => {
-				// Other chain sources don't leave synchronous callbacks running after their
+			#[cfg(feature = "chain-esplora")]
+			ChainSourceKind::Esplora(_) => {
+				// An Esplora chain source doesn't leave synchronous callbacks running after its
 				// driving future is cancelled.
 			},
+			#[cfg(feature = "chain-electrum")]
+			ChainSourceKind::Electrum(electrum_chain_source) => electrum_chain_source.begin_shutdown(),
+			// The run ends before the shutdown can cancel a sync of the run.
+			#[cfg(feature = "chain-bitcoind")]
+			ChainSourceKind::Bitcoind(bitcoind_chain_source) => bitcoind_chain_source.end_run(),
 		}
 	}
 
@@ -309,11 +364,16 @@ impl ChainSource {
 		}
 	}
 
+	/// Syncs the chain listeners in the background until the stop signal. `run` is the run that
+	/// `begin_run` began for this task.
 	pub(crate) async fn continuously_sync_wallets(
-		&self, stop_sync_receiver: tokio::sync::watch::Receiver<()>, onchain_wallet: Arc<Wallet>,
-		channel_manager: Arc<ChannelManager>, chain_monitor: Arc<ChainMonitor>,
-		output_sweeper: Arc<Sweeper>,
+		&self, run: Option<SyncRun>, stop_sync_receiver: tokio::sync::watch::Receiver<()>,
+		onchain_wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>,
+		chain_monitor: Arc<ChainMonitor>, output_sweeper: Arc<Sweeper>,
 	) {
+		#[cfg(not(feature = "chain-bitcoind"))]
+		let _ = &run;
+
 		match &self.kind {
 			#[cfg(feature = "chain-esplora")]
 			ChainSourceKind::Esplora(esplora_chain_source) => {
@@ -367,6 +427,7 @@ impl ChainSource {
 			ChainSourceKind::Bitcoind(bitcoind_chain_source) => {
 				bitcoind_chain_source
 					.continuously_sync_wallets(
+						run,
 						stop_sync_receiver,
 						onchain_wallet,
 						channel_manager,
@@ -489,11 +550,11 @@ impl ChainSource {
 	}
 
 	pub(crate) async fn poll_and_update_listeners(
-		&self, onchain_wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>,
-		chain_monitor: Arc<ChainMonitor>, output_sweeper: Arc<Sweeper>,
+		&self, run: Option<SyncRun>, onchain_wallet: Arc<Wallet>,
+		channel_manager: Arc<ChannelManager>,
 	) -> Result<(), Error> {
 		#[cfg(not(feature = "chain-bitcoind"))]
-		let _ = (&onchain_wallet, &channel_manager, &chain_monitor, &output_sweeper);
+		let _ = (&run, &onchain_wallet, &channel_manager);
 
 		match &self.kind {
 			#[cfg(feature = "chain-esplora")]
@@ -511,12 +572,7 @@ impl ChainSource {
 			#[cfg(feature = "chain-bitcoind")]
 			ChainSourceKind::Bitcoind(bitcoind_chain_source) => {
 				bitcoind_chain_source
-					.poll_and_update_listeners(
-						onchain_wallet,
-						channel_manager,
-						chain_monitor,
-						output_sweeper,
-					)
+					.poll_and_update_listeners(run, onchain_wallet, channel_manager)
 					.await
 			},
 		}
