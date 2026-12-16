@@ -547,7 +547,10 @@ impl Drop for PostgresStoreResources {
 		}
 		// The final mutation may release the last resources reference on a store runtime worker.
 		// Allow lease shutdown to progress while this worker waits for completion.
-		let completion = self.lease_shutdown_complete.get_mut().unwrap();
+		// The mutex only makes the receiver `Sync`, and nothing locks it. Take the receiver even
+		// from a poisoned mutex: a panic here would skip the wait for the lease release.
+		let completion =
+			self.lease_shutdown_complete.get_mut().unwrap_or_else(PoisonError::into_inner);
 		let wait = || completion.recv_timeout(NODE_LEASE_RELEASE_TIMEOUT);
 		let result = match tokio::runtime::Handle::try_current() {
 			Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -1023,8 +1026,12 @@ impl PostgresStoreInner {
 		Ok(())
 	}
 
+	// A panic while the lock of `write_version_locks` is held, such as the debug assertion of
+	// `clean_locks`, comes before any change of the map. So a poisoned lock still guards a valid
+	// map, and later writes continue with it.
 	fn get_inner_lock_ref(&self, locking_key: String) -> Arc<tokio::sync::Mutex<u64>> {
-		let mut outer_lock = self.write_version_locks.lock().unwrap();
+		let mut outer_lock =
+			self.write_version_locks.lock().unwrap_or_else(PoisonError::into_inner);
 		Arc::clone(&outer_lock.entry(locking_key).or_default())
 	}
 
@@ -1351,8 +1358,9 @@ impl PostgresStoreInner {
 		// If there are no arcs in use elsewhere, this means that there are no in-flight writes. We can remove the map
 		// entry to prevent leaking memory. The two arcs that are expected are the one in the map and the one held here
 		// in inner_lock_ref. The outer lock is obtained first, to avoid a new arc being cloned after we've already
-		// counted.
-		let mut outer_lock = self.write_version_locks.lock().unwrap();
+		// counted. A poisoned lock still guards a valid map, see `get_inner_lock_ref`.
+		let mut outer_lock =
+			self.write_version_locks.lock().unwrap_or_else(PoisonError::into_inner);
 
 		let strong_count = Arc::strong_count(inner_lock_ref);
 		debug_assert!(strong_count >= 2, "Unexpected PostgresStore strong count");
@@ -1391,14 +1399,21 @@ mod tests {
 		.unwrap()
 	}
 
-	async fn cleanup_store(store: &PostgresStore) {
-		// Stop renewal before removing its table.
-		store.resources.lease_renewal_task.abort();
-		let kv_table = store.inner.kv_table_name_sql.clone();
-		let lease_table = &store.inner.node_lease_table_name_sql;
-		let client = store.inner.pool.connections[0].lock().await;
-		let _ =
-			client.execute(&format!("DROP TABLE IF EXISTS {kv_table}, {lease_table}"), &[]).await;
+	// Stops the store as its last owner does, which ends renewal and releases the lease. Then
+	// removes both tables on a connection of its own, because a pool connection of the store can be
+	// closed. A failed removal fails the test, so that no later run finds the table or its lease.
+	async fn cleanup_store(store: PostgresStore) {
+		assert_eq!(
+			Arc::strong_count(&store.resources),
+			1,
+			"an outstanding mutation keeps the store running"
+		);
+		let drop_tables = format!(
+			"DROP TABLE {}, {}",
+			store.inner.kv_table_name_sql, store.inner.node_lease_table_name_sql
+		);
+		drop(store);
+		test_database_client().await.batch_execute(&drop_tables).await.unwrap();
 	}
 
 	#[test]
@@ -1497,7 +1512,7 @@ mod tests {
 			KVStore::read(&store, "test_ns", "", "key").await.unwrap_err().kind(),
 			io::ErrorKind::NotFound
 		);
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -1544,7 +1559,7 @@ mod tests {
 		.expect_err("background renewal must panic on lease loss");
 		let panic = error.into_panic();
 		assert!(panic.downcast_ref::<&str>().unwrap().contains("PostgreSQL node lease was lost"));
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	struct WarningWriter(tokio::sync::mpsc::UnboundedSender<String>);
@@ -1660,7 +1675,7 @@ mod tests {
 		assert!(renewed_expiry > blocked_expiry);
 		assert!(!store.resources.lease_renewal_task.is_finished());
 		KVStore::write(&store, "test_ns", "", "key", vec![1]).await.unwrap();
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -1687,7 +1702,7 @@ mod tests {
 		drop(second);
 		// The panicked renewal task cannot release its lease during shutdown.
 		store.inner.release_node_lease().await.unwrap();
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	// A connection to the test database that no store uses.
@@ -1737,7 +1752,7 @@ mod tests {
 		}
 		assert!(failed_attempts >= 10, "only {failed_attempts} failed attempts were retried");
 		store.inner.release_node_lease().await.unwrap();
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 		client.batch_execute("DROP FUNCTION test_pg_lease_error() CASCADE").await.unwrap();
 	}
 
@@ -1763,7 +1778,7 @@ mod tests {
 		assert!(!message.contains(&hex), "{message}");
 		assert!(!message.contains("Failing row"), "{message}");
 		drop(client);
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	// The test does not use the test database, because its server can accept any password.
@@ -1972,7 +1987,7 @@ mod tests {
 			.expect("the watchdog must abort soon after the lease loss")
 			.unwrap();
 		assert!(aborted_at >= abort_at);
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2033,7 +2048,7 @@ mod tests {
 	async fn read_write_remove_list_persist() {
 		let store = create_test_store("test_rwrl").await;
 		do_read_write_remove_list_persist(&store).await;
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2041,8 +2056,8 @@ mod tests {
 		let store_0 = create_test_store("test_pg_store_0").await;
 		let store_1 = create_test_store("test_pg_store_1").await;
 		do_test_store(&store_0, &store_1);
-		cleanup_store(&store_0).await;
-		cleanup_store(&store_1).await;
+		cleanup_store(store_0).await;
+		cleanup_store(store_1).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2065,7 +2080,7 @@ mod tests {
 			]
 		);
 
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	async fn kill_connection(store: &PostgresStore) {
@@ -2112,7 +2127,7 @@ mod tests {
 		let data = KVStore::read(&store, ns, sub, "key_b").await.unwrap();
 		assert_eq!(data, vec![2u8; 8]);
 
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2161,7 +2176,7 @@ mod tests {
 			vec![2]
 		);
 		KVStore::write(&second_store, "test_ns", "test_sub", "key", vec![3]).await.unwrap();
-		cleanup_store(&second_store).await;
+		cleanup_store(second_store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2220,7 +2235,7 @@ mod tests {
 		assert_eq!(all_keys[0], format!("key_{:04}", num_entries - 1));
 		assert_eq!(all_keys[num_entries - 1], "key_0000");
 
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2259,7 +2274,7 @@ mod tests {
 			KVStore::read(&store, primary_namespace, secondary_namespace, "first").await.unwrap();
 		assert_eq!(data, vec![99u8; 8]);
 
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2272,7 +2287,7 @@ mod tests {
 		assert!(response.keys.is_empty());
 		assert!(response.next_page_token.is_none());
 
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2298,7 +2313,7 @@ mod tests {
 			PaginatedKVStore::list_paginated(&store, "ns_a", "other", None).await.unwrap();
 		assert_eq!(response.keys, vec!["key_4"]);
 
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2318,7 +2333,7 @@ mod tests {
 		assert_eq!(response.keys, vec!["c", "a"]);
 		assert!(response.next_page_token.is_none());
 
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2352,7 +2367,7 @@ mod tests {
 		assert_eq!(response.keys.len(), 1);
 		assert!(response.next_page_token.is_none());
 
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2375,7 +2390,7 @@ mod tests {
 		// Newest first.
 		assert_eq!(response.keys, vec!["key_4", "key_3", "key_2", "key_1", "key_0"]);
 
-		cleanup_store(&store).await;
+		cleanup_store(store).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2417,7 +2432,7 @@ mod tests {
 
 			assert_eq!(response.keys, vec!["key_c", "key_b", "key_a"]);
 
-			cleanup_store(&store).await;
+			cleanup_store(store).await;
 		}
 	}
 
